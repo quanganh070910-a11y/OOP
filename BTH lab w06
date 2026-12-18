@@ -1,0 +1,676 @@
+"""
+/****************************************
+Mã sinh viên: 202418843
+Họ tên: Dương Quang Anh
+****************************************/
+
+Bài thực hành - Hệ thống mượn thiết bị phòng học.
+- Device: lớp trừu tượng cho thiết bị cho mượn.
+- AirConditionerRemote, Micro, ProjectorRemote: các thiết bị cụ thể.
+- ClassRoom: phòng học, kết tập nhiều Device.
+- IBorrower: interface người mượn; Lecturer, TeachingAssistant thực thi.
+- BorrowItem: một dòng mượn (một thiết bị) trong phiếu.
+- BorrowingSlip: phiếu mượn, hợp thành từ nhiều BorrowItem.
+- BorrowingException và các lớp con: ngoại lệ nghiệp vụ.
+"""
+
+from abc import ABC, abstractmethod
+from enum import Enum
+import datetime
+
+LATE_FEE_PER_DAY = 10000      # Phí trả muộn mỗi ngày (VNĐ)
+MAX_PERIOD = 12               # Số tiết tối đa trong một ngày
+
+
+class DeviceStatus(Enum):
+    """Trạng thái của thiết bị."""
+    AVAILABLE = 1
+    BORROWED = 2
+    UNDER_MAINTENANCE = 3
+
+
+# =====================================================================
+# NGOẠI LỆ NGHIỆP VỤ
+# =====================================================================
+class BorrowingException(Exception):
+    """Ngoại lệ cơ sở cho mọi lỗi nghiệp vụ mượn/trả thiết bị."""
+
+    def __init__(self, message: str, innerException: Exception = None):
+        super().__init__(message)
+        self.innerException = innerException
+
+
+class DeviceUnavailableException(BorrowingException):
+    """Thiết bị không ở trạng thái AVAILABLE."""
+
+    def __init__(self, deviceId: str, currentStatus: DeviceStatus):
+        super().__init__(f"Thiết bị {deviceId} không sẵn sàng (trạng thái hiện tại: {currentStatus.name}).")
+        self.deviceId = deviceId
+        self.currentStatus = currentStatus
+
+
+class BorrowLimitExceededException(BorrowingException):
+    """Người mượn đã đạt số thiết bị tối đa trong một phiếu."""
+
+    def __init__(self, borrowerId: str, maximumDevices: int):
+        super().__init__(f"Người mượn {borrowerId} đã đạt giới hạn {maximumDevices} thiết bị, không thể mượn thêm.")
+        self.borrowerId = borrowerId
+        self.maximumDevices = maximumDevices
+
+
+class InvalidBorrowPeriodException(BorrowingException):
+    """Số ngày mượn <= 0 hoặc vượt quá số ngày tối đa của thiết bị."""
+
+    def __init__(self, deviceId: str, requestedDays: int, maxDays: int):
+        super().__init__(f"Số ngày mượn {requestedDays} không hợp lệ cho thiết bị {deviceId} "
+                         f"(phải từ 1 đến {maxDays} ngày).")
+        self.deviceId = deviceId
+        self.requestedDays = requestedDays
+        self.maxDays = maxDays
+
+
+class DuplicateDeviceException(BorrowingException):
+    """Thiết bị đã có trong phiếu mượn."""
+
+    def __init__(self, deviceId: str):
+        super().__init__(f"Thiết bị {deviceId} đã tồn tại trong phiếu mượn.")
+        self.deviceId = deviceId
+
+
+class DeviceNotInSlipException(BorrowingException):
+    """Yêu cầu trả một thiết bị không thuộc phiếu."""
+
+    def __init__(self, deviceId: str):
+        super().__init__(f"Thiết bị {deviceId} không thuộc phiếu mượn này.")
+        self.deviceId = deviceId
+
+
+class DeviceAlreadyReturnedException(BorrowingException):
+    """Thiết bị trong phiếu đã được trả trước đó."""
+
+    def __init__(self, deviceId: str):
+        super().__init__(f"Thiết bị {deviceId} đã được trả trước đó.")
+        self.deviceId = deviceId
+
+
+class InvalidReturnDateException(BorrowingException):
+    """
+    Ngày trả trước ngày mượn.
+    Ngoại lệ bổ sung (ngoài các ngoại lệ bắt buộc) để bắt riêng, rõ nghĩa hơn BorrowingException chung.
+    """
+
+    def __init__(self, deviceId: str, borrowedDate: datetime.datetime, returnedDate: datetime.datetime):
+        super().__init__(f"Ngày trả {returnedDate:%d/%m/%Y} của thiết bị {deviceId} "
+                         f"trước ngày mượn {borrowedDate:%d/%m/%Y}.")
+        self.deviceId = deviceId
+        self.borrowedDate = borrowedDate
+        self.returnedDate = returnedDate
+
+
+# =====================================================================
+# LỚP TRỪU TƯỢNG DEVICE VÀ CÁC LỚP DẪN XUẤT
+# =====================================================================
+class Device(ABC):
+    """
+    Lớp trừu tượng cho thiết bị cho mượn.
+
+    Bất biến:
+    - id, name khác rỗng; purchasePrice > 0; 0 < yearInUse <= năm hiện tại.
+    - maxBorrowDays > 0.
+    - status luôn là một giá trị của DeviceStatus.
+    """
+
+    def __init__(self, id: str, name: str, yearInUse: int, purchasePrice: float,
+                 status: DeviceStatus, maxBorrowDays: int):
+        currentYear = datetime.datetime.now().year
+        if not isinstance(id, str) or not id.strip():
+            raise ValueError("Mã thiết bị không được rỗng")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Tên thiết bị không được rỗng")
+        if purchasePrice <= 0:
+            raise ValueError("Giá mua phải lớn hơn 0")
+        if yearInUse <= 0 or yearInUse > currentYear:
+            raise ValueError("Năm đưa vào sử dụng phải > 0 và không lớn hơn năm hiện tại")
+        if maxBorrowDays <= 0:
+            raise ValueError("Số ngày mượn tối đa phải lớn hơn 0")
+
+        self._id = id.strip()
+        self._name = name.strip()
+        self._yearInUse = yearInUse
+        self._purchasePrice = float(purchasePrice)
+        self._maxBorrowDays = maxBorrowDays
+        self._status = None
+        self.status = status            # đi qua setter để kiểm tra kiểu
+
+    @property
+    def id(self) -> str:
+        return self._id
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def yearInUse(self) -> int:
+        return self._yearInUse
+
+    @property
+    def purchasePrice(self) -> float:
+        return self._purchasePrice
+
+    @property
+    def maxBorrowDays(self) -> int:
+        return self._maxBorrowDays
+
+    @property
+    def age(self) -> int:
+        """Số năm thiết bị đã được sử dụng."""
+        return datetime.datetime.now().year - self._yearInUse
+
+    @property
+    def status(self) -> DeviceStatus:
+        return self._status
+
+    @status.setter
+    def status(self, value: DeviceStatus) -> None:
+        if not isinstance(value, DeviceStatus):
+            raise TypeError("Trạng thái phải là một giá trị của DeviceStatus")
+        self._status = value
+
+    @abstractmethod
+    def GetDeviceType(self) -> str:
+        """Tên loại thiết bị (mỗi lớp con tự cài đặt)."""
+        pass
+
+    def __str__(self) -> str:
+        return (f"[{self.GetDeviceType()}] {self._id} - {self._name} | "
+                f"Năm sử dụng: {self._yearInUse} | Giá mua: {self._purchasePrice:,.0f} | "
+                f"Mượn tối đa: {self._maxBorrowDays} ngày | Trạng thái: {self._status.name}")
+
+
+class AirConditionerRemote(Device):
+    """Điều khiển điều hòa, mượn tối đa mặc định 3 ngày."""
+
+    def __init__(self, id: str, name: str, yearInUse: int, purchasePrice: float,
+                 status: DeviceStatus = DeviceStatus.AVAILABLE, maxBorrowDays: int = 3):
+        super().__init__(id, name, yearInUse, purchasePrice, status, maxBorrowDays)
+
+    def GetDeviceType(self) -> str:
+        return "Điều khiển điều hòa"
+
+
+class Micro(Device):
+    """Micro, mượn tối đa mặc định 1 ngày."""
+
+    def __init__(self, id: str, name: str, yearInUse: int, purchasePrice: float,
+                 status: DeviceStatus = DeviceStatus.AVAILABLE, maxBorrowDays: int = 1):
+        super().__init__(id, name, yearInUse, purchasePrice, status, maxBorrowDays)
+
+    def GetDeviceType(self) -> str:
+        return "Micro"
+
+
+class ProjectorRemote(Device):
+    """Điều khiển máy chiếu, mượn tối đa mặc định 5 ngày."""
+
+    def __init__(self, id: str, name: str, yearInUse: int, purchasePrice: float,
+                 status: DeviceStatus = DeviceStatus.AVAILABLE, maxBorrowDays: int = 5):
+        super().__init__(id, name, yearInUse, purchasePrice, status, maxBorrowDays)
+
+    def GetDeviceType(self) -> str:
+        return "Điều khiển máy chiếu"
+
+
+# =====================================================================
+# KẾT TẬP: ClassRoom chứa nhiều Device
+# =====================================================================
+class ClassRoom:
+    """
+    Phòng học chứa các thiết bị.
+    Bất biến: không có hai thiết bị trùng mã trong cùng một phòng.
+    """
+
+    def __init__(self, roomId: str, roomName: str, capacity: int):
+        if not roomId or not roomId.strip():
+            raise ValueError("Mã phòng không được rỗng")
+        if capacity <= 0:
+            raise ValueError("Sức chứa phải lớn hơn 0")
+        self._roomId = roomId.strip()
+        self._roomName = roomName
+        self._capacity = capacity
+        self._devices: list[Device] = []
+
+    @property
+    def roomId(self) -> str:
+        return self._roomId
+
+    @property
+    def roomName(self) -> str:
+        return self._roomName
+
+    @property
+    def capacity(self) -> int:
+        return self._capacity
+
+    @property
+    def devices(self) -> list[Device]:
+        """Trả về bản sao để bên ngoài không sửa trực tiếp danh sách."""
+        return list(self._devices)
+
+    def AddDevice(self, device: Device) -> None:
+        if device is None:
+            raise ValueError("Không chấp nhận đối tượng thiết bị None")
+        if not isinstance(device, Device):
+            raise TypeError("Chỉ được thêm đối tượng kiểu Device")
+        if self.FindDevice(device.id) is not None:
+            raise ValueError(f"Thiết bị mã {device.id} đã có trong phòng {self._roomId}")
+        self._devices.append(device)
+
+    def FindDevice(self, id: str) -> Device | None:
+        for dv in self._devices:
+            if dv.id == id:
+                return dv
+        return None
+
+    def RemoveDevice(self, id: str) -> bool:
+        device = self.FindDevice(id)
+        if device is not None:
+            self._devices.remove(device)
+            return True
+        return False
+
+    def GetDevicesRequiringMaintenance(self) -> list[Device]:
+        """Thiết bị đang bảo trì hoặc đã dùng quá 5 năm."""
+        return [dv for dv in self._devices
+                if dv.status == DeviceStatus.UNDER_MAINTENANCE or dv.age > 5]
+
+    def GetAvailableDevices(self) -> list[Device]:
+        """Thiết bị đang sẵn sàng cho mượn."""
+        return [dv for dv in self._devices if dv.status == DeviceStatus.AVAILABLE]
+
+
+# =====================================================================
+# INTERFACE IBorrower VÀ CÁC LỚP THỰC THI
+# =====================================================================
+class IBorrower(ABC):
+    """Interface người mượn: chỉ khai báo hành vi, không có dữ liệu hay cài đặt."""
+
+    @property
+    @abstractmethod
+    def borrowerId(self) -> str:
+        pass
+
+    @property
+    @abstractmethod
+    def fullName(self) -> str:
+        pass
+
+    @abstractmethod
+    def GetMaximumDevices(self) -> int:
+        """Số thiết bị tối đa được mượn trong một phiếu."""
+        pass
+
+
+def _checkBorrowerInfo(borrowerId: str, fullName: str) -> None:
+    """Kiểm tra dữ liệu chung của người mượn."""
+    if not borrowerId or not borrowerId.strip():
+        raise ValueError("Mã người mượn không được rỗng")
+    if not fullName or not fullName.strip():
+        raise ValueError("Họ tên người mượn không được rỗng")
+
+
+class Lecturer(IBorrower):
+    """Giảng viên: mượn tối đa 3 thiết bị."""
+
+    def __init__(self, borrowerId: str, fullName: str):
+        _checkBorrowerInfo(borrowerId, fullName)
+        self._borrowerId = borrowerId.strip()
+        self._fullName = fullName.strip()
+
+    @property
+    def borrowerId(self) -> str:
+        return self._borrowerId
+
+    @property
+    def fullName(self) -> str:
+        return self._fullName
+
+    def GetMaximumDevices(self) -> int:
+        return 3
+
+
+class TeachingAssistant(IBorrower):
+    """Trợ giảng: mượn tối đa 2 thiết bị."""
+
+    def __init__(self, borrowerId: str, fullName: str):
+        _checkBorrowerInfo(borrowerId, fullName)
+        self._borrowerId = borrowerId.strip()
+        self._fullName = fullName.strip()
+
+    @property
+    def borrowerId(self) -> str:
+        return self._borrowerId
+
+    @property
+    def fullName(self) -> str:
+        return self._fullName
+
+    def GetMaximumDevices(self) -> int:
+        return 2
+
+
+# =====================================================================
+# BORROWITEM: một dòng mượn trong phiếu
+# =====================================================================
+class BorrowItem:
+    """
+    Một thiết bị được mượn trong phiếu.
+
+    Bất biến:
+    - device khác None; dueDate >= borrowedDate; 1 <= fromPeriod <= toPeriod <= MAX_PERIOD.
+    - IsReturned == True khi và chỉ khi ReturnedDate khác None.
+    - ReturnedDate (nếu có) >= borrowedDate.
+    """
+
+    def __init__(self, device: Device, borrowedDate: datetime.datetime, dueDate: datetime.datetime,
+                 fromPeriod: int, toPeriod: int):
+        if device is None:
+            raise ValueError("Thiết bị không được None")
+        if dueDate < borrowedDate:
+            raise ValueError("Hạn trả phải sau hoặc bằng ngày mượn")
+        if not (1 <= fromPeriod <= toPeriod <= MAX_PERIOD):
+            raise ValueError(f"Tiết học phải thỏa 1 <= tiết bắt đầu <= tiết kết thúc <= {MAX_PERIOD}")
+
+        self._device = device
+        self._borrowedDate = borrowedDate
+        self._dueDate = dueDate
+        self._fromPeriod = fromPeriod
+        self._toPeriod = toPeriod
+        self._returnedDate = None
+
+    @property
+    def device(self) -> Device:
+        return self._device
+
+    @property
+    def borrowedDate(self) -> datetime.datetime:
+        return self._borrowedDate
+
+    @property
+    def dueDate(self) -> datetime.datetime:
+        return self._dueDate
+
+    @property
+    def fromPeriod(self) -> int:
+        return self._fromPeriod
+
+    @property
+    def toPeriod(self) -> int:
+        return self._toPeriod
+
+    @property
+    def ReturnedDate(self) -> datetime.datetime | None:
+        return self._returnedDate
+
+    @property
+    def IsReturned(self) -> bool:
+        return self._returnedDate is not None
+
+    def Return(self, returnedDate: datetime.datetime) -> None:
+        """Ghi nhận trả thiết bị; không đổi trạng thái nếu ném ngoại lệ."""
+        if self.IsReturned:
+            raise DeviceAlreadyReturnedException(self._device.id)
+        if returnedDate < self._borrowedDate:
+            raise InvalidReturnDateException(self._device.id, self._borrowedDate, returnedDate)
+        self._returnedDate = returnedDate
+
+    def GetLateDays(self, asOf: datetime.datetime = None) -> int:
+        """
+        Số ngày trễ hạn.
+        - Đã trả: tính theo ngày trả.
+        - Chưa trả: tính theo ngày asOf (nếu không truyền thì trả về 0).
+        """
+        endDate = self._returnedDate if self.IsReturned else asOf
+        if endDate is None:
+            return 0
+        return max(0, (endDate.date() - self._dueDate.date()).days)
+
+    def CalculateLateFee(self) -> float:
+        """Phí trả muộn, chỉ tính khi thiết bị đã được trả."""
+        if not self.IsReturned:
+            return 0.0
+        return self.GetLateDays() * LATE_FEE_PER_DAY
+
+
+# =====================================================================
+# BORROWINGSLIP: phiếu mượn (hợp thành từ nhiều BorrowItem)
+# =====================================================================
+class BorrowingSlip:
+    """
+    Phiếu mượn thiết bị.
+
+    Bất biến:
+    - Số dòng mượn <= borrower.GetMaximumDevices().
+    - Không có hai dòng mượn cùng một thiết bị.
+    - Mỗi thiết bị chưa trả trong phiếu có trạng thái BORROWED.
+    """
+
+    def __init__(self, slipId: str, borrower: IBorrower, teachingRoom: str, borrowedDate: datetime.datetime):
+        if not slipId or not slipId.strip():
+            raise ValueError("Mã phiếu không hợp lệ")
+        if borrower is None or not isinstance(borrower, IBorrower):
+            raise ValueError("Người mượn phải là một đối tượng IBorrower")
+        if not teachingRoom or not teachingRoom.strip():
+            raise ValueError("Phòng dạy không hợp lệ")
+        if not isinstance(borrowedDate, datetime.datetime):
+            raise ValueError("Ngày mượn không hợp lệ")
+
+        self._slipId = slipId.strip()
+        self._borrower = borrower
+        self._teachingRoom = teachingRoom.strip()
+        self._borrowedDate = borrowedDate
+        self._items: list[BorrowItem] = []
+
+    @property
+    def slipId(self) -> str:
+        return self._slipId
+
+    @property
+    def borrower(self) -> IBorrower:
+        return self._borrower
+
+    @property
+    def teachingRoom(self) -> str:
+        return self._teachingRoom
+
+    @property
+    def borrowedDate(self) -> datetime.datetime:
+        return self._borrowedDate
+
+    @property
+    def items(self) -> list[BorrowItem]:
+        """Trả về bản sao để bên ngoài không thêm/xóa trực tiếp."""
+        return list(self._items)
+
+    def _findItem(self, deviceId: str) -> BorrowItem | None:
+        for item in self._items:
+            if item.device.id == deviceId:
+                return item
+        return None
+
+    def AddDevice(self, device: Device, borrowDays: int, fromPeriod: int = 1, toPeriod: int = 5) -> None:
+        """
+        Thêm thiết bị vào phiếu. Kiểm tra hết điều kiện TRƯỚC khi thay đổi dữ liệu,
+        nên nếu ném ngoại lệ thì phiếu và trạng thái thiết bị giữ nguyên.
+        """
+        if device is None:
+            raise ValueError("Thiết bị không được None")
+        if borrowDays <= 0 or borrowDays > device.maxBorrowDays:
+            raise InvalidBorrowPeriodException(device.id, borrowDays, device.maxBorrowDays)
+        if self._findItem(device.id) is not None:
+            raise DuplicateDeviceException(device.id)
+        if len(self._items) >= self._borrower.GetMaximumDevices():
+            raise BorrowLimitExceededException(self._borrower.borrowerId, self._borrower.GetMaximumDevices())
+        if device.status != DeviceStatus.AVAILABLE:
+            raise DeviceUnavailableException(device.id, device.status)
+
+        dueDate = self._borrowedDate + datetime.timedelta(days=borrowDays)
+        item = BorrowItem(device, self._borrowedDate, dueDate, fromPeriod, toPeriod)
+
+        # Chỉ thay đổi dữ liệu sau khi mọi kiểm tra đã qua
+        self._items.append(item)
+        device.status = DeviceStatus.BORROWED
+
+    def ReturnDevice(self, deviceId: str, returnedDate: datetime.datetime) -> float:
+        """Trả thiết bị, trả về phí trả muộn."""
+        if not deviceId or not deviceId.strip():
+            raise ValueError("Mã thiết bị không được rỗng")
+        item = self._findItem(deviceId)
+        if item is None:
+            raise DeviceNotInSlipException(deviceId)
+
+        item.Return(returnedDate)                 # có thể ném ngoại lệ, khi đó không đổi trạng thái
+        item.device.status = DeviceStatus.AVAILABLE
+        return item.CalculateLateFee()
+
+    def GetTotalLateFee(self) -> float:
+        """Tổng phí trả muộn của các thiết bị đã trả."""
+        return sum(item.CalculateLateFee() for item in self._items)
+
+    def GetOverdueItems(self, asOf: datetime.datetime) -> list[BorrowItem]:
+        """Các thiết bị chưa trả và đã quá hạn tính đến ngày asOf."""
+        return [item for item in self._items if not item.IsReturned and item.GetLateDays(asOf) > 0]
+
+
+# =====================================================================
+# HÀM HỖ TRỢ HIỂN THỊ VÀ KIỂM THỬ
+# =====================================================================
+def PrintSlipReport(slip: BorrowingSlip, asOf: datetime.datetime) -> None:
+    """In tình trạng từng thiết bị trong phiếu tính đến ngày asOf."""
+    print(f"Phiếu {slip.slipId} | {slip.borrower.fullName} | {slip.teachingRoom} | "
+          f"mượn {slip.borrowedDate:%d/%m/%Y} | xem ngày {asOf:%d/%m/%Y}")
+    for item in slip.items:
+        if not item.IsReturned:
+            lateDays = item.GetLateDays(asOf)
+            state = f"QUÁ HẠN {lateDays} ngày - CHƯA TRẢ" if lateDays > 0 else "Chưa trả"
+        elif item.CalculateLateFee() > 0:
+            state = f"Trả muộn {item.GetLateDays()} ngày (phạt {item.CalculateLateFee():,.0f})"
+        else:
+            state = "Trả đúng hạn"
+        print(f"   - {item.device.id:<6} hạn {item.dueDate:%d/%m} | {state}")
+    print(f"   => Tổng phí trả muộn: {slip.GetTotalLateFee():,.0f} VNĐ")
+
+
+def RunCase(title: str, action, device: Device = None) -> None:
+    """Chạy một tình huống lỗi, bắt ngoại lệ và kiểm tra trạng thái thiết bị không bị thay đổi."""
+    print(f"\n[{title}]")
+    before = device.status if device else None
+    try:
+        action()
+        print("   !! Không có ngoại lệ (không mong đợi)")
+    except BorrowingException as e:
+        print(f"   Bắt {type(e).__name__}: {e}")
+    except (ValueError, TypeError) as e:
+        print(f"   Bắt {type(e).__name__}: {e}")
+    finally:
+        if device is not None:
+            same = "giữ nguyên" if before == device.status else "BỊ THAY ĐỔI"
+            print(f"   (Kiểm tra) {device.id}: {before.name} -> {device.status.name} ({same})")
+
+
+if __name__ == "__main__":
+    print("=== BẮT ĐẦU KIỂM THỬ HỆ THỐNG MƯỢN THIẾT BỊ ===")
+    today = datetime.datetime(2026, 10, 15)
+    day = datetime.timedelta(days=1)
+
+    # Dữ liệu
+    lecturer = Lecturer("GV01", "TS.HTTB")
+    ta = TeachingAssistant("TA01", "ThS.BTĐ")
+
+    acRemote = AirConditionerRemote("AC01", "Panasonic Remote", 2023, 500000)
+    mic = Micro("MIC01", "Micro không dây Sony", 2022, 1200000)
+    projectorRemote = ProjectorRemote("PRJ01", "Epson Remote", 2021, 800000)
+    brokenAc = AirConditionerRemote("AC02", "Daikin Remote (hỏng)", 2020, 500000, DeviceStatus.UNDER_MAINTENANCE)
+
+    room = ClassRoom("P101", "Phòng 101", 60)
+    for d in (acRemote, mic, projectorRemote, brokenAc):
+        room.AddDevice(d)
+    print("\nThiết bị trong phòng P101:")
+    for d in room.devices:
+        print("  ", d)
+    print("Thiết bị cần bảo trì:", [d.id for d in room.GetDevicesRequiringMaintenance()])
+
+    # ---------------- 1. Luồng thành công ----------------
+    print("\n--- 1. Kiểm thử luồng thành công ---")
+    slip = BorrowingSlip("SLIP01", lecturer, "Phòng P101", today)
+    slip.AddDevice(projectorRemote, borrowDays=3)            # hạn 18/10
+    slip.AddDevice(mic, borrowDays=1)                        # hạn 16/10
+    slip.AddDevice(acRemote, borrowDays=2, fromPeriod=3, toPeriod=4)   # hạn 17/10
+    print(f"Tạo phiếu cho {lecturer.fullName} với {len(slip.items)} thiết bị. "
+          f"Trạng thái PRJ01: {projectorRemote.status.name}")
+
+    fee1 = slip.ReturnDevice("PRJ01", today + 3 * day)
+    print(f"Trả PRJ01 ngày 18/10 (đúng hạn). Phí: {fee1:,.0f} VNĐ | Trạng thái: {projectorRemote.status.name}")
+    fee2 = slip.ReturnDevice("MIC01", today + 3 * day)
+    print(f"Trả MIC01 ngày 18/10 (muộn 2 ngày). Phí: {fee2:,.0f} VNĐ")
+
+    PrintSlipReport(slip, asOf=today + 5 * day)
+    print("Thiết bị quá hạn chưa trả:", [i.device.id for i in slip.GetOverdueItems(today + 5 * day)])
+
+    # ---------------- 2. Các tình huống ngoại lệ ----------------
+    print("\n--- 2. Kiểm thử các tình huống ngoại lệ ---")
+
+    slip2 = BorrowingSlip("SLIP02", lecturer, "Phòng P102", today)
+    RunCase("Test 1: Mượn thiết bị đang bảo trì",
+            lambda: slip2.AddDevice(brokenAc, borrowDays=2), brokenAc)
+
+    slip3 = BorrowingSlip("SLIP03", ta, "Phòng P103", today)
+    d1 = AirConditionerRemote("AC10", "Remote 1", 2023, 100000)
+    d2 = AirConditionerRemote("AC11", "Remote 2", 2023, 100000)
+    d3 = AirConditionerRemote("AC12", "Remote 3", 2023, 100000)
+    slip3.AddDevice(d1, 1)
+    slip3.AddDevice(d2, 1)
+    RunCase("Test 2: Trợ giảng mượn thiết bị thứ 3", lambda: slip3.AddDevice(d3, 1), d3)
+    print(f"   Số thiết bị trong phiếu vẫn là: {len(slip3.items)}")
+
+    mic2 = Micro("MIC02", "Micro 02", 2024, 1500000)
+    slip4 = BorrowingSlip("SLIP04", lecturer, "Phòng P104", today)
+    slip4.AddDevice(mic2, 1)
+    RunCase("Test 3: Thêm trùng thiết bị vào phiếu", lambda: slip4.AddDevice(mic2, 1), mic2)
+
+    mic3 = Micro("MIC03", "Micro 03", 2024, 1500000)
+    slip5 = BorrowingSlip("SLIP05", lecturer, "Phòng P105", today)
+    RunCase("Test 4: Mượn micro 3 ngày (tối đa 1 ngày)",
+            lambda: slip5.AddDevice(mic3, borrowDays=3), mic3)
+    RunCase("Test 5: Số ngày mượn = 0", lambda: slip5.AddDevice(mic3, borrowDays=0), mic3)
+
+    slip6 = BorrowingSlip("SLIP06", lecturer, "Phòng P106", today)
+    RunCase("Test 6: Trả thiết bị không có trong phiếu", lambda: slip6.ReturnDevice("AC99", today))
+
+    prj2 = ProjectorRemote("PRJ02", "Remote máy chiếu 02", 2024, 400000)
+    slip7 = BorrowingSlip("SLIP07", lecturer, "Phòng P107", today)
+    slip7.AddDevice(prj2, 2)
+    slip7.ReturnDevice("PRJ02", today + day)
+    RunCase("Test 7: Trả cùng một thiết bị hai lần",
+            lambda: slip7.ReturnDevice("PRJ02", today + day), prj2)
+
+    prj3 = ProjectorRemote("PRJ03", "Remote máy chiếu 03", 2024, 400000)
+    slip8 = BorrowingSlip("SLIP08", lecturer, "Phòng P108", today)
+    slip8.AddDevice(prj3, 2)
+    RunCase("Test 8: Ngày trả trước ngày mượn",
+            lambda: slip8.ReturnDevice("PRJ03", today - day), prj3)
+    print(f"   Thiết bị vẫn đang được mượn? {not slip8.items[0].IsReturned}")
+
+    slip9 = BorrowingSlip("SLIP09", lecturer, "Phòng P109", today)
+    RunCase("Test 9: Mượn thiết bị đang được người khác mượn (MIC02)",
+            lambda: slip9.AddDevice(mic2, 1), mic2)
+
+    prj4 = ProjectorRemote("PRJ04", "Remote máy chiếu 04", 2024, 400000)
+    RunCase("Test 10: Tiết bắt đầu > tiết kết thúc",
+            lambda: slip9.AddDevice(prj4, 1, fromPeriod=5, toPeriod=2), prj4)
+    print(f"   Số thiết bị trong phiếu SLIP09: {len(slip9.items)}")
+
+    RunCase("Test 11: Gán trạng thái sai kiểu cho thiết bị",
+            lambda: setattr(prj4, "status", "AVAILABLE"), prj4)
+
+    print("\n=== KẾT THÚC KIỂM THỬ ===")
