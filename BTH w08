@@ -1,0 +1,599 @@
+"""
+/****************************************
+Mã sinh viên: 202418843
+Họ tên: Dương Quang Anh
+****************************************/
+
+Bài thực hành - Delegate & Event: giám sát thiết bị dạy học.
+- Event: mô phỏng event của C# (đăng ký bằng +=, hủy bằng -=, phát bằng invoke).
+- TeachingDevice: lớp trừu tượng, phát 2 event: statusChanged và alertRaised.
+- ProjectorRemote, AirConditionerRemote, WirelessMicrophone: thiết bị cụ thể, phát cảnh báo theo ngưỡng.
+- ConsoleNotificationService, DeviceAuditLogger, MaintenanceService, FilteredAlertSubscriber: các subscriber.
+- DeviceMonitoringCoordinator: đăng ký / hủy đăng ký tập trung.
+"""
+
+from abc import ABC, abstractmethod
+from enum import Enum
+from typing import Callable, List
+import datetime
+
+
+class DeviceStatus(Enum):
+    """Trạng thái thiết bị."""
+    AVAILABLE = 1
+    BORROWED = 2
+    UNDER_MAINTENANCE = 3
+
+
+class AlertSeverity(Enum):
+    """Mức độ cảnh báo."""
+    INFORMATION = 1
+    WARNING = 2
+    CRITICAL = 3
+
+
+# =====================================================================
+# LỚP DỮ LIỆU SỰ KIỆN (chỉ đọc)
+# =====================================================================
+class DeviceStatusChangedEventArgs:
+    """Dữ liệu của sự kiện thay đổi trạng thái."""
+
+    def __init__(self, deviceId: str, oldStatus: DeviceStatus, newStatus: DeviceStatus,
+                 changedAt: datetime.datetime):
+        self._deviceId = deviceId
+        self._oldStatus = oldStatus
+        self._newStatus = newStatus
+        self._changedAt = changedAt
+
+    @property
+    def deviceId(self) -> str:
+        return self._deviceId
+
+    @property
+    def oldStatus(self) -> DeviceStatus:
+        return self._oldStatus
+
+    @property
+    def newStatus(self) -> DeviceStatus:
+        return self._newStatus
+
+    @property
+    def changedAt(self) -> datetime.datetime:
+        return self._changedAt
+
+
+class DeviceAlertEventArgs:
+    """Dữ liệu của sự kiện cảnh báo."""
+
+    def __init__(self, deviceId: str, message: str, severity: AlertSeverity, occurredAt: datetime.datetime):
+        self._deviceId = deviceId
+        self._message = message
+        self._severity = severity
+        self._occurredAt = occurredAt
+
+    @property
+    def deviceId(self) -> str:
+        return self._deviceId
+
+    @property
+    def message(self) -> str:
+        return self._message
+
+    @property
+    def severity(self) -> AlertSeverity:
+        return self._severity
+
+    @property
+    def occurredAt(self) -> datetime.datetime:
+        return self._occurredAt
+
+
+# =====================================================================
+# NGOẠI LỆ NGHIỆP VỤ
+# =====================================================================
+class InvalidDeviceReadingException(Exception):
+    """Giá trị đọc (pin, tín hiệu) nằm ngoài khoảng [0, 100]."""
+
+    def __init__(self, deviceId: str, readingName: str, invalidValue):
+        super().__init__(f"Giá trị {readingName} không hợp lệ ({invalidValue!r}) cho thiết bị {deviceId}. "
+                         f"Phải là số nguyên từ 0 đến 100.")
+        self._deviceId = deviceId
+        self._readingName = readingName
+        self._invalidValue = invalidValue
+
+    @property
+    def deviceId(self) -> str:
+        return self._deviceId
+
+    @property
+    def readingName(self) -> str:
+        return self._readingName
+
+    @property
+    def invalidValue(self):
+        return self._invalidValue
+
+
+def _checkReading(deviceId: str, readingName: str, value) -> None:
+    """Kiểm tra giá trị đọc là số nguyên trong [0, 100]."""
+    if not isinstance(value, int) or isinstance(value, bool) or not (0 <= value <= 100):
+        raise InvalidDeviceReadingException(deviceId, readingName, value)
+
+
+# =====================================================================
+# EVENT: mô phỏng delegate đa hướng (multicast) của C#
+# =====================================================================
+class Event:
+    """
+    Danh sách các hàm xử lý (handler) có chữ ký handler(sender, e).
+    - event += handler : đăng ký (không đăng ký trùng).
+    - event -= handler : hủy đăng ký.
+    - invoke(sender, e): gọi lần lượt mọi handler.
+    """
+
+    def __init__(self):
+        self._handlers: List[Callable] = []
+
+    def __iadd__(self, handler: Callable):
+        if not callable(handler):
+            raise TypeError("Handler phải là hàm có thể gọi được.")
+        if handler not in self._handlers:
+            self._handlers.append(handler)
+        return self
+
+    def __isub__(self, handler: Callable):
+        if handler in self._handlers:
+            self._handlers.remove(handler)
+        return self
+
+    @property
+    def handlerCount(self) -> int:
+        return len(self._handlers)
+
+    def invoke(self, sender, e) -> None:
+        """
+        Gọi mọi handler. Duyệt trên bản sao để handler có thể tự hủy đăng ký khi đang chạy.
+        Một handler lỗi không làm các handler còn lại bị bỏ qua; lỗi được in ra.
+        """
+        for handler in list(self._handlers):
+            try:
+                handler(sender, e)
+            except Exception as ex:
+                print(f"   [EVENT] Handler {getattr(handler, '__qualname__', handler)} lỗi: {ex}")
+
+
+# =====================================================================
+# LỚP TRỪU TƯỢNG TeachingDevice (publisher)
+# =====================================================================
+class TeachingDevice(ABC):
+    """
+    Thiết bị dạy học, phát 2 event:
+    - statusChanged: khi trạng thái thực sự thay đổi.
+    - alertRaised: khi có cảnh báo.
+
+    Bất biến: id, name khác rỗng; status luôn là DeviceStatus.
+    Trạng thái chỉ đổi qua ChangeStatus() để event luôn được phát.
+    """
+
+    def __init__(self, id: str, name: str, status: DeviceStatus = DeviceStatus.AVAILABLE):
+        if not isinstance(id, str) or not id.strip():
+            raise ValueError("Mã thiết bị không được rỗng")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Tên thiết bị không được rỗng")
+        if not isinstance(status, DeviceStatus):
+            raise TypeError("Trạng thái phải là DeviceStatus")
+
+        self._id = id.strip()
+        self._name = name.strip()
+        self._status = status
+        self.statusChanged = Event()
+        self.alertRaised = Event()
+
+    @property
+    def id(self) -> str:
+        return self._id
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def status(self) -> DeviceStatus:
+        """Chỉ đọc: muốn đổi trạng thái phải gọi ChangeStatus()."""
+        return self._status
+
+    @abstractmethod
+    def GetDeviceType(self) -> str:
+        """Tên loại thiết bị."""
+        pass
+
+    def ChangeStatus(self, newStatus: DeviceStatus) -> None:
+        """Đổi trạng thái; chỉ phát event khi trạng thái mới khác trạng thái cũ."""
+        if not isinstance(newStatus, DeviceStatus):
+            raise TypeError("Trạng thái phải là DeviceStatus")
+        if newStatus == self._status:
+            return
+        oldStatus = self._status
+        self._status = newStatus
+        self.OnStatusChanged(DeviceStatusChangedEventArgs(self._id, oldStatus, newStatus, datetime.datetime.now()))
+
+    def RaiseAlert(self, message: str, severity: AlertSeverity) -> None:
+        self.OnAlertRaised(DeviceAlertEventArgs(self._id, message, severity, datetime.datetime.now()))
+
+    def OnStatusChanged(self, e: DeviceStatusChangedEventArgs) -> None:
+        self.statusChanged.invoke(self, e)
+
+    def OnAlertRaised(self, e: DeviceAlertEventArgs) -> None:
+        self.alertRaised.invoke(self, e)
+
+    def __str__(self) -> str:
+        return f"[{self.GetDeviceType()}] {self._id} - {self._name} ({self._status.name})"
+
+
+# =====================================================================
+# CÁC LỚP DẪN XUẤT
+# Quy tắc chung: chỉ cảnh báo khi giá trị VỪA VƯỢT ngưỡng (chuyển từ tốt sang xấu),
+# tránh phát lặp cảnh báo mỗi lần cập nhật.
+# =====================================================================
+class ProjectorRemote(TeachingDevice):
+    """Điều khiển máy chiếu: cảnh báo WARNING khi pin < 20%, CRITICAL khi pin = 0%."""
+
+    LOW_BATTERY = 20
+
+    def __init__(self, id: str, name: str, batteryLevel: int, status: DeviceStatus = DeviceStatus.AVAILABLE):
+        super().__init__(id, name, status)
+        _checkReading(self.id, "pin", batteryLevel)
+        self._batteryLevel = batteryLevel
+
+    @property
+    def batteryLevel(self) -> int:
+        return self._batteryLevel
+
+    def GetDeviceType(self) -> str:
+        return "Điều khiển máy chiếu"
+
+    def UpdateBatteryLevel(self, newLevel: int) -> None:
+        _checkReading(self.id, "pin", newLevel)
+        oldLevel = self._batteryLevel
+        self._batteryLevel = newLevel
+
+        if newLevel == 0 and oldLevel != 0:
+            self.RaiseAlert("Mức pin bằng 0%, thiết bị ngừng hoạt động!", AlertSeverity.CRITICAL)
+        elif 0 < newLevel < self.LOW_BATTERY <= oldLevel:
+            self.RaiseAlert(f"Mức pin xuống thấp ({newLevel}%)", AlertSeverity.WARNING)
+
+
+class AirConditionerRemote(TeachingDevice):
+    """Điều khiển điều hòa: CRITICAL khi mất phản hồi, INFORMATION khi hoạt động lại."""
+
+    def __init__(self, id: str, name: str, assignedRoom: str, isResponsive: bool = True,
+                 status: DeviceStatus = DeviceStatus.AVAILABLE):
+        super().__init__(id, name, status)
+        if not isinstance(assignedRoom, str) or not assignedRoom.strip():
+            raise ValueError("Phòng lắp đặt không được rỗng")
+        self._assignedRoom = assignedRoom.strip()
+        self._isResponsive = bool(isResponsive)
+
+    @property
+    def assignedRoom(self) -> str:
+        return self._assignedRoom
+
+    @property
+    def isResponsive(self) -> bool:
+        return self._isResponsive
+
+    def GetDeviceType(self) -> str:
+        return "Điều khiển điều hòa"
+
+    def UpdateResponseState(self, isResponsive: bool) -> None:
+        """Chỉ phát cảnh báo khi trạng thái phản hồi thay đổi."""
+        isResponsive = bool(isResponsive)
+        if isResponsive == self._isResponsive:
+            return
+        self._isResponsive = isResponsive
+        if isResponsive:
+            self.RaiseAlert(f"Điều hòa tại {self._assignedRoom} đã hoạt động trở lại.", AlertSeverity.INFORMATION)
+        else:
+            self.RaiseAlert(f"Điều hòa tại {self._assignedRoom} không phản hồi tín hiệu.", AlertSeverity.CRITICAL)
+
+
+class WirelessMicrophone(TeachingDevice):
+    """Micro không dây: cảnh báo theo pin (< 30%) và chất lượng tín hiệu (< 40%)."""
+
+    LOW_BATTERY = 30
+    LOW_SIGNAL = 40
+
+    def __init__(self, id: str, name: str, batteryLevel: int, signalQuality: int,
+                 status: DeviceStatus = DeviceStatus.AVAILABLE):
+        super().__init__(id, name, status)
+        _checkReading(self.id, "pin", batteryLevel)
+        _checkReading(self.id, "tín hiệu", signalQuality)
+        self._batteryLevel = batteryLevel
+        self._signalQuality = signalQuality
+
+    @property
+    def batteryLevel(self) -> int:
+        return self._batteryLevel
+
+    @property
+    def signalQuality(self) -> int:
+        return self._signalQuality
+
+    def GetDeviceType(self) -> str:
+        return "Micro không dây"
+
+    def UpdateBatteryLevel(self, newLevel: int) -> None:
+        _checkReading(self.id, "pin", newLevel)
+        oldLevel = self._batteryLevel
+        self._batteryLevel = newLevel
+
+        if newLevel == 0 and oldLevel != 0:
+            self.RaiseAlert("Pin micro bằng 0%!", AlertSeverity.CRITICAL)
+        elif 0 < newLevel < self.LOW_BATTERY <= oldLevel:
+            self.RaiseAlert(f"Pin micro thấp ({newLevel}%)", AlertSeverity.WARNING)
+
+    def UpdateSignalQuality(self, newQuality: int) -> None:
+        _checkReading(self.id, "tín hiệu", newQuality)
+        oldQuality = self._signalQuality
+        self._signalQuality = newQuality
+
+        if newQuality == 0 and oldQuality != 0:
+            self.RaiseAlert("Tín hiệu micro mất hoàn toàn (0%)!", AlertSeverity.CRITICAL)
+        elif 0 < newQuality < self.LOW_SIGNAL <= oldQuality:
+            self.RaiseAlert(f"Chất lượng tín hiệu micro kém ({newQuality}%)", AlertSeverity.WARNING)
+
+
+# =====================================================================
+# CÁC SUBSCRIBER
+# =====================================================================
+class ConsoleNotificationService:
+    """Hiển thị mọi cảnh báo ra màn hình."""
+
+    def __init__(self):
+        self._count = 0
+
+    @property
+    def count(self) -> int:
+        return self._count
+
+    def HandleAlert(self, sender, e: DeviceAlertEventArgs) -> None:
+        self._count += 1
+        print(f"   [THÔNG BÁO] [{e.severity.name}] {e.deviceId}: {e.message}")
+
+
+class DeviceAuditLogger:
+    """Ghi lịch sử thay đổi trạng thái."""
+
+    def __init__(self):
+        self._entries: List[str] = []
+
+    @property
+    def entries(self) -> List[str]:
+        return list(self._entries)
+
+    def HandleStatusChanged(self, sender, e: DeviceStatusChangedEventArgs) -> None:
+        entry = f"{e.changedAt:%Y-%m-%d %H:%M:%S} : {e.deviceId}, {e.oldStatus.name} -> {e.newStatus.name}"
+        self._entries.append(entry)
+        print(f"   [AUDIT] {entry}")
+
+
+class MaintenanceService:
+    """Tạo yêu cầu bảo trì cho cảnh báo CRITICAL; bỏ qua các mức khác."""
+
+    def __init__(self):
+        self._requests: List[str] = []
+
+    @property
+    def requests(self) -> List[str]:
+        return list(self._requests)
+
+    def HandleCriticalAlert(self, sender, e: DeviceAlertEventArgs) -> None:
+        if e.severity != AlertSeverity.CRITICAL:
+            return
+        request = f"Yêu cầu bảo trì cho {e.deviceId}: {e.message}"
+        self._requests.append(request)
+        print(f"   [BẢO TRÌ] Đã tạo phiếu: {request}")
+
+
+# =====================================================================
+# DELEGATE & CALLBACK: subscriber nhận hàm lọc và hàm xử lý từ bên ngoài
+# =====================================================================
+AlertFilter = Callable[[DeviceAlertEventArgs], bool]
+AlertAction = Callable[[DeviceAlertEventArgs], None]
+
+
+class FilteredAlertSubscriber:
+    """Chỉ gọi action khi filterFunc(e) trả về True."""
+
+    def __init__(self, filterFunc: AlertFilter, action: AlertAction):
+        if not callable(filterFunc) or not callable(action):
+            raise TypeError("filterFunc và action phải là hàm.")
+        self._filter = filterFunc
+        self._action = action
+
+    def HandleAlert(self, sender, e: DeviceAlertEventArgs) -> None:
+        if self._filter(e):
+            self._action(e)
+
+
+# =====================================================================
+# LỚP ĐIỀU PHỐI ĐĂNG KÝ
+# =====================================================================
+class DeviceMonitoringCoordinator:
+    """
+    Đăng ký / hủy đăng ký tập trung các subscriber vào các thiết bị.
+    Hỗ trợ 'with' để tự hủy đăng ký khi kết thúc (tránh rò rỉ handler).
+    """
+
+    def __init__(self, devices: List[TeachingDevice], notificationService: ConsoleNotificationService,
+                 auditLogger: DeviceAuditLogger, maintenanceService: MaintenanceService):
+        if not devices:
+            raise ValueError("Danh sách thiết bị không được rỗng")
+        self._devices = list(devices)
+        self._notificationService = notificationService
+        self._auditLogger = auditLogger
+        self._maintenanceService = maintenanceService
+        self._extraAlertHandlers: List[Callable] = []
+        self._isSubscribed = False
+
+    @property
+    def isSubscribed(self) -> bool:
+        return self._isSubscribed
+
+    def AddAlertHandler(self, handler: Callable) -> None:
+        """Thêm handler cảnh báo tùy biến (ví dụ FilteredAlertSubscriber), được quản lý cùng vòng đời."""
+        self._extraAlertHandlers.append(handler)
+        if self._isSubscribed:
+            for device in self._devices:
+                device.alertRaised += handler
+
+    def Subscribe(self) -> None:
+        if self._isSubscribed:
+            return
+        for device in self._devices:
+            device.statusChanged += self._auditLogger.HandleStatusChanged
+            device.alertRaised += self._notificationService.HandleAlert
+            device.alertRaised += self._maintenanceService.HandleCriticalAlert
+            for handler in self._extraAlertHandlers:
+                device.alertRaised += handler
+        self._isSubscribed = True
+        print("[COORDINATOR] Đã đăng ký event cho", len(self._devices), "thiết bị.")
+
+    def Unsubscribe(self) -> None:
+        if not self._isSubscribed:
+            return
+        for device in self._devices:
+            device.statusChanged -= self._auditLogger.HandleStatusChanged
+            device.alertRaised -= self._notificationService.HandleAlert
+            device.alertRaised -= self._maintenanceService.HandleCriticalAlert
+            for handler in self._extraAlertHandlers:
+                device.alertRaised -= handler
+        self._isSubscribed = False
+        print("[COORDINATOR] Đã hủy đăng ký event.")
+
+    def Dispose(self) -> None:
+        self.Unsubscribe()
+
+    def __enter__(self):
+        self.Subscribe()
+        return self
+
+    def __exit__(self, excType, excValue, traceback):
+        self.Dispose()
+        return False
+
+
+# =====================================================================
+# KIỂM THỬ
+# =====================================================================
+results = {"pass": 0, "fail": 0}
+
+
+def check(testName: str, actual, expected) -> None:
+    ok = actual == expected
+    results["pass" if ok else "fail"] += 1
+    print(f"  [{'PASS' if ok else 'FAIL'}] {testName}: {actual}" + ("" if ok else f" (kỳ vọng {expected})"))
+
+
+def expectError(testName: str, expectedType, func, *args) -> None:
+    try:
+        func(*args)
+        results["fail"] += 1
+        print(f"  [FAIL] {testName}: không ném lỗi")
+    except expectedType as e:
+        results["pass"] += 1
+        print(f"  [PASS] {testName} -> {type(e).__name__}: {e}")
+    except Exception as e:
+        results["fail"] += 1
+        print(f"  [FAIL] {testName}: ném sai loại {type(e).__name__}: {e}")
+
+
+if __name__ == "__main__":
+    print("=== KIỂM THỬ CHỦ ĐỀ DELEGATE & EVENT ===")
+
+    pj = ProjectorRemote("PJ01", "Remote máy chiếu Sony", 85)
+    ac = AirConditionerRemote("AC01", "Remote điều hòa phòng 203", "Phòng 203", True)
+    mic = WirelessMicrophone("MIC01", "Micro không dây Shure", 50, 70)
+
+    notifier = ConsoleNotificationService()
+    logger = DeviceAuditLogger()
+    maintenance = MaintenanceService()
+
+    # Subscriber dùng delegate (lambda) để lọc riêng cảnh báo CRITICAL
+    criticalAlerts: List[str] = []
+    criticalFilter = FilteredAlertSubscriber(
+        filterFunc=lambda alert: alert.severity == AlertSeverity.CRITICAL,
+        action=lambda alert: criticalAlerts.append(alert.deviceId))
+
+    coordinator = DeviceMonitoringCoordinator([pj, ac, mic], notifier, logger, maintenance)
+    coordinator.AddAlertHandler(criticalFilter.HandleAlert)
+
+    with coordinator:
+        print("\n--- 1. Thay đổi trạng thái -> DeviceAuditLogger ---")
+        pj.ChangeStatus(DeviceStatus.BORROWED)
+        pj.ChangeStatus(DeviceStatus.UNDER_MAINTENANCE)
+        pj.ChangeStatus(DeviceStatus.UNDER_MAINTENANCE)          # không đổi -> không phát event
+        check("Số dòng audit (đổi cùng trạng thái không ghi)", len(logger.entries), 2)
+        check("Trạng thái PJ01", pj.status, DeviceStatus.UNDER_MAINTENANCE)
+
+        print("\n--- 2. Máy chiếu pin 85 -> 15 (WARNING), 15 -> 10 (không lặp lại) ---")
+        pj.UpdateBatteryLevel(15)
+        pj.UpdateBatteryLevel(10)
+        check("Số thông báo sau mục 2", notifier.count, 1)
+        check("Số phiếu bảo trì (WARNING không tạo phiếu)", len(maintenance.requests), 0)
+
+        print("\n--- 3. Máy chiếu pin -> 0 (CRITICAL -> tạo phiếu bảo trì) ---")
+        pj.UpdateBatteryLevel(0)
+        check("Số phiếu bảo trì", len(maintenance.requests), 1)
+
+        print("\n--- 4. Điều hòa mất phản hồi (CRITICAL), gửi lại False (không lặp), phục hồi (INFORMATION) ---")
+        ac.UpdateResponseState(False)
+        ac.UpdateResponseState(False)
+        ac.UpdateResponseState(True)
+        check("Số phiếu bảo trì (INFORMATION không tạo phiếu)", len(maintenance.requests), 2)
+        check("Điều hòa đang phản hồi", ac.isResponsive, True)
+
+        print("\n--- 5. Micro pin 50 -> 20 (WARNING), tín hiệu 70 -> 25 (WARNING) ---")
+        mic.UpdateBatteryLevel(20)
+        mic.UpdateBatteryLevel(15)                              # vẫn dưới ngưỡng -> không lặp cảnh báo
+        mic.UpdateSignalQuality(25)
+        check("Pin micro", mic.batteryLevel, 15)
+        check("Tín hiệu micro (property)", mic.signalQuality, 25)
+
+        print("\n--- 6. Micro pin -> 0: FilteredAlertSubscriber (delegate lọc CRITICAL) ---")
+        mic.UpdateBatteryLevel(0)
+        check("Thiết bị bị lọc CRITICAL", criticalAlerts, ["PJ01", "AC01", "MIC01"])
+        check("Tổng số thông báo (2 máy chiếu + 2 điều hòa + 3 micro)", notifier.count, 7)
+
+        print("\n--- 7. Một handler bị lỗi không làm hỏng các handler khác ---")
+        def brokenHandler(sender, e):
+            raise RuntimeError("handler hỏng")
+        mic.alertRaised += brokenHandler
+        mic.UpdateSignalQuality(0)
+        mic.alertRaised -= brokenHandler
+        check("Phiếu bảo trì vẫn được tạo", len(maintenance.requests), 4)
+
+        print("\n--- 8. Ngoại lệ giá trị đọc không hợp lệ ---")
+        expectError("Micro pin 150", InvalidDeviceReadingException, mic.UpdateBatteryLevel, 150)
+        expectError("Micro tín hiệu -1", InvalidDeviceReadingException, mic.UpdateSignalQuality, -1)
+        expectError("Máy chiếu pin là chuỗi", InvalidDeviceReadingException, pj.UpdateBatteryLevel, "50")
+        expectError("Tạo micro pin 101", InvalidDeviceReadingException, WirelessMicrophone, "M2", "Mic", 101, 50)
+        expectError("Tạo máy chiếu pin -5", InvalidDeviceReadingException, ProjectorRemote, "P2", "PJ", -5)
+        expectError("Mã thiết bị rỗng", ValueError, ProjectorRemote, " ", "PJ", 50)
+        expectError("Phòng điều hòa rỗng", ValueError, AirConditionerRemote, "A2", "AC", "")
+        expectError("ChangeStatus sai kiểu", TypeError, pj.ChangeStatus, "BORROWED")
+        expectError("Tạo trực tiếp TeachingDevice", TypeError, TeachingDevice, "X", "Y")
+        check("Pin micro giữ nguyên sau lỗi", mic.batteryLevel, 0)
+
+    print("\n--- 9. Sau khi Dispose: không subscriber nào nhận event ---")
+    countBefore, requestsBefore, logBefore = notifier.count, len(maintenance.requests), len(logger.entries)
+    ac.UpdateResponseState(False)
+    pj.ChangeStatus(DeviceStatus.AVAILABLE)
+    check("Coordinator đã hủy đăng ký", coordinator.isSubscribed, False)
+    check("Không có thông báo mới", notifier.count, countBefore)
+    check("Không có phiếu bảo trì mới", len(maintenance.requests), requestsBefore)
+    check("Không có dòng audit mới", len(logger.entries), logBefore)
+    check("Filter subscriber cũng đã bị hủy", len(criticalAlerts), 4)
+    check("Số handler còn lại trên AC01", ac.alertRaised.handlerCount, 0)
+
+    print(f"\nTỔNG KẾT: {results['pass']} PASS / {results['fail']} FAIL")
