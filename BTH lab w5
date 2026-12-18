@@ -1,0 +1,473 @@
+"""
+/****************************************
+Mã sinh viên: 202418843
+Họ tên: Dương Quang Anh
+****************************************/
+
+Bài tuần 5 - Quản lý thiết bị phòng thực hành.
+- Device: lớp trừu tượng cho mọi thiết bị.
+- INetworkable: interface cho thiết bị có khả năng kết nối mạng.
+- Computer, Printer, NetworkPrinter, Projector: các lớp thiết bị cụ thể.
+- LabRoom: phòng thực hành, kết tập nhiều Device.
+"""
+
+from abc import ABC, abstractmethod
+from enum import Enum
+import datetime
+
+
+def _currentYear() -> int:
+    """Trả về năm hiện tại (dùng chung cho việc tính tuổi thiết bị)."""
+    return datetime.datetime.now().year
+
+
+class DeviceStatus(Enum):
+    """Trạng thái của thiết bị."""
+    ACTIVE = 1
+    UNDER_MAINTENANCE = 2
+    RETIRED = 3
+
+
+# =====================================================================
+# LỚP TRỪU TƯỢNG
+# =====================================================================
+class Device(ABC):
+    """
+    Lớp trừu tượng cho mọi thiết bị trong phòng thực hành.
+
+    Bất biến:
+    - id và name khác rỗng.
+    - purchasePrice > 0.
+    - 0 < yearInUse <= năm hiện tại.
+    - status luôn là một giá trị của DeviceStatus.
+    """
+
+    def __init__(self, id: str, name: str, yearInUse: int, purchasePrice: float, status: DeviceStatus):
+        if not isinstance(id, str) or not id.strip():
+            raise ValueError("Mã thiết bị không được rỗng")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Tên thiết bị không được rỗng")
+        if purchasePrice <= 0:
+            raise ValueError("Giá mua phải lớn hơn 0")
+        if yearInUse <= 0 or yearInUse > _currentYear():
+            raise ValueError("Năm đưa vào sử dụng phải > 0 và không lớn hơn năm hiện tại")
+        if not isinstance(status, DeviceStatus):
+            raise TypeError("Trạng thái phải là một giá trị của DeviceStatus")
+
+        self._id = id.strip()
+        self._name = name.strip()
+        self._yearInUse = yearInUse
+        self._purchasePrice = float(purchasePrice)
+        self._status = status
+
+    # ----- Thuộc tính chỉ đọc -----
+    @property
+    def id(self) -> str:
+        return self._id
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def yearInUse(self) -> int:
+        return self._yearInUse
+
+    @property
+    def purchasePrice(self) -> float:
+        return self._purchasePrice
+
+    @property
+    def status(self) -> DeviceStatus:
+        return self._status
+
+    @property
+    def age(self) -> int:
+        """Số năm thiết bị đã được sử dụng tính đến năm hiện tại."""
+        return _currentYear() - self._yearInUse
+
+    @abstractmethod
+    def CalculateAnnualMaintenanceCost(self) -> float:
+        """Tính chi phí bảo trì dự kiến trong một năm (mỗi lớp con tự cài đặt)."""
+        pass
+
+    def __str__(self) -> str:
+        return (f"Mã thiết bị: {self._id} | Tên thiết bị: {self._name} | "
+                f"Năm đưa vào sử dụng: {self._yearInUse} | "
+                f"Giá mua: {self._purchasePrice:,.0f} | Trạng thái: {self._status.name}")
+
+
+# =====================================================================
+# INTERFACE
+# =====================================================================
+class INetworkable(ABC):
+    """
+    Interface cho các thiết bị có thể kết nối mạng.
+    Chỉ khai báo hành vi (không có thuộc tính dữ liệu, không có cài đặt).
+    """
+
+    @property
+    @abstractmethod
+    def IpAddress(self) -> str | None:
+        """Địa chỉ IP hiện tại, None nếu chưa kết nối."""
+        pass
+
+    @property
+    @abstractmethod
+    def IsConnected(self) -> bool:
+        """True nếu thiết bị đang kết nối mạng."""
+        pass
+
+    @abstractmethod
+    def Connect(self, ipAddress: str) -> None:
+        """Kết nối thiết bị vào mạng với địa chỉ IP cho trước."""
+        pass
+
+    @abstractmethod
+    def Disconnect(self) -> None:
+        """Ngắt kết nối mạng."""
+        pass
+
+
+# =====================================================================
+# CÁC LỚP DẪN XUẤT
+# =====================================================================
+class Computer(Device, INetworkable):
+    """Máy tính: là một Device và có khả năng kết nối mạng."""
+
+    def __init__(self, id: str, name: str, yearInUse: int, purchasePrice: float, status: DeviceStatus,
+                 ram: int, processor: str, hasDiscreteGPU: bool):
+        super().__init__(id, name, yearInUse, purchasePrice, status)
+        if ram <= 0:
+            raise ValueError("Dung lượng RAM phải lớn hơn 0")
+        if not processor or not processor.strip():
+            raise ValueError("Tên bộ xử lý không được rỗng")
+
+        self._ram = ram
+        self._processor = processor.strip()
+        self._hasDiscreteGPU = bool(hasDiscreteGPU)
+        self._ipAddress = None
+        self._isConnected = False
+
+    @property
+    def ram(self) -> int:
+        return self._ram
+
+    @property
+    def processor(self) -> str:
+        return self._processor
+
+    @property
+    def hasDiscreteGPU(self) -> bool:
+        return self._hasDiscreteGPU
+
+    def CalculateAnnualMaintenanceCost(self) -> float:
+        """5% giá mua; +2% nếu có GPU rời; +1% nếu đã dùng quá 5 năm."""
+        cost = self.purchasePrice * 0.05
+        if self._hasDiscreteGPU:
+            cost += self.purchasePrice * 0.02
+        if self.age > 5:
+            cost += self.purchasePrice * 0.01
+        return cost
+
+    # ----- Cài đặt INetworkable -----
+    @property
+    def IpAddress(self) -> str | None:
+        return self._ipAddress
+
+    @property
+    def IsConnected(self) -> bool:
+        return self._isConnected
+
+    def Connect(self, ipAddress: str) -> None:
+        if not ipAddress or not ipAddress.strip():
+            raise ValueError("Địa chỉ IP không được rỗng")
+        if self._isConnected:
+            raise RuntimeError("Không cho phép kết nối lại khi thiết bị đang kết nối")
+        self._ipAddress = ipAddress.strip()
+        self._isConnected = True
+
+    def Disconnect(self) -> None:
+        self._isConnected = False
+        self._ipAddress = None
+
+
+class Printer(Device):
+    """Máy in thông thường: KHÔNG có khả năng kết nối mạng."""
+
+    def __init__(self, id: str, name: str, yearInUse: int, purchasePrice: float, status: DeviceStatus,
+                 printerType: str, pagePrinted: int, hasColor: bool):
+        super().__init__(id, name, yearInUse, purchasePrice, status)
+        if not printerType or not printerType.strip():
+            raise ValueError("Loại máy in không được rỗng")
+        if pagePrinted < 0:
+            raise ValueError("Số trang đã in không được âm")
+
+        self._printerType = printerType.strip()
+        self._pagePrinted = pagePrinted
+        self._hasColor = bool(hasColor)
+
+    @property
+    def printerType(self) -> str:
+        return self._printerType
+
+    @property
+    def pagePrinted(self) -> int:
+        return self._pagePrinted
+
+    @property
+    def hasColor(self) -> bool:
+        return self._hasColor
+
+    def CalculateAnnualMaintenanceCost(self) -> float:
+        """4% giá mua; +500.000 nếu đã in > 100.000 trang; +300.000 nếu in màu."""
+        cost = self.purchasePrice * 0.04
+        if self._pagePrinted > 100000:
+            cost += 500000
+        if self._hasColor:
+            cost += 300000
+        return cost
+
+
+class NetworkPrinter(Printer, INetworkable):
+    """
+    Máy in mạng.
+    Phương án thiết kế: không phải máy in nào cũng có mạng, nên chỉ lớp
+    NetworkPrinter (kế thừa Printer) mới thực thi INetworkable.
+    Cách tính chi phí bảo trì dùng lại của Printer.
+    """
+
+    def __init__(self, id: str, name: str, yearInUse: int, purchasePrice: float, status: DeviceStatus,
+                 printerType: str, pagePrinted: int, hasColor: bool):
+        super().__init__(id, name, yearInUse, purchasePrice, status, printerType, pagePrinted, hasColor)
+        self._ipAddress = None
+        self._isConnected = False
+
+    # ----- Cài đặt INetworkable -----
+    @property
+    def IpAddress(self) -> str | None:
+        return self._ipAddress
+
+    @property
+    def IsConnected(self) -> bool:
+        return self._isConnected
+
+    def Connect(self, ipAddress: str) -> None:
+        if not ipAddress or not ipAddress.strip():
+            raise ValueError("Địa chỉ IP không được rỗng")
+        if self._isConnected:
+            raise RuntimeError("Không cho phép kết nối lại khi thiết bị đang kết nối")
+        self._ipAddress = ipAddress.strip()
+        self._isConnected = True
+
+    def Disconnect(self) -> None:
+        self._isConnected = False
+        self._ipAddress = None
+
+
+class Projector(Device):
+    """Máy chiếu."""
+
+    def __init__(self, id: str, name: str, yearInUse: int, purchasePrice: float, status: DeviceStatus,
+                 brightnessLumen: int, bulbHoursUsed: int):
+        super().__init__(id, name, yearInUse, purchasePrice, status)
+        if brightnessLumen <= 0:
+            raise ValueError("Độ sáng phải lớn hơn 0")
+        if bulbHoursUsed < 0:
+            raise ValueError("Số giờ dùng bóng đèn không được âm")
+
+        self._brightnessLumen = brightnessLumen
+        self._bulbHoursUsed = bulbHoursUsed
+
+    @property
+    def brightnessLumen(self) -> int:
+        return self._brightnessLumen
+
+    @property
+    def bulbHoursUsed(self) -> int:
+        return self._bulbHoursUsed
+
+    def CalculateAnnualMaintenanceCost(self) -> float:
+        """3% giá mua; +1.500.000 nếu bóng đèn đã dùng > 3.000 giờ."""
+        cost = self.purchasePrice * 0.03
+        if self._bulbHoursUsed > 3000:
+            cost += 1500000
+        return cost
+
+
+# =====================================================================
+# KẾT TẬP: LabRoom chứa nhiều Device
+# =====================================================================
+class LabRoom:
+    """
+    Phòng thực hành, chứa danh sách thiết bị.
+
+    Bất biến: không có hai thiết bị trùng mã trong cùng một phòng.
+    """
+
+    def __init__(self, roomId: str, roomName: str, capacity: int):
+        if not roomId or not roomId.strip():
+            raise ValueError("Mã phòng không được rỗng")
+        if capacity <= 0:
+            raise ValueError("Sức chứa phải lớn hơn 0")
+
+        self._roomId = roomId.strip()
+        self._roomName = roomName
+        self._capacity = capacity
+        self._devices: list[Device] = []
+
+    @property
+    def roomId(self) -> str:
+        return self._roomId
+
+    @property
+    def roomName(self) -> str:
+        return self._roomName
+
+    @property
+    def capacity(self) -> int:
+        return self._capacity
+
+    @property
+    def devices(self) -> list[Device]:
+        """Trả về bản sao để bên ngoài không sửa trực tiếp danh sách."""
+        return list(self._devices)
+
+    def AddDevice(self, device: Device) -> None:
+        """Thêm thiết bị; từ chối None, đối tượng không phải Device, hoặc trùng mã."""
+        if device is None:
+            raise ValueError("Không chấp nhận đối tượng thiết bị None")
+        if not isinstance(device, Device):
+            raise TypeError("Chỉ được thêm đối tượng kiểu Device")
+        if self.FindDevice(device.id) is not None:
+            raise ValueError(f"Thiết bị mã {device.id} đã có trong phòng {self._roomId}")
+        self._devices.append(device)
+
+    def FindDevice(self, id: str) -> Device | None:
+        """Tìm thiết bị theo mã, trả về None nếu không có."""
+        for dv in self._devices:
+            if dv.id == id:
+                return dv
+        return None
+
+    def RemoveDevice(self, id: str) -> bool:
+        """Xóa thiết bị theo mã, trả về True nếu xóa được."""
+        device = self.FindDevice(id)
+        if device is not None:
+            self._devices.remove(device)
+            return True
+        return False
+
+    def CalculateAnnualMaintenanceCost(self) -> float:
+        """
+        Tổng chi phí bảo trì của phòng.
+        ĐA HÌNH: gọi cùng một phương thức trên kiểu Device, mỗi lớp con
+        tự chạy công thức riêng của mình.
+        """
+        return sum(dv.CalculateAnnualMaintenanceCost() for dv in self._devices)
+
+    def GetDevicesRequiringMaintenance(self) -> list[Device]:
+        """Thiết bị đang bảo trì hoặc đã dùng quá 5 năm."""
+        return [dv for dv in self._devices
+                if dv.status == DeviceStatus.UNDER_MAINTENANCE or dv.age > 5]
+
+    def GetNetworkableDevices(self) -> list[INetworkable]:
+        """Lọc ra các thiết bị có thực thi interface INetworkable."""
+        return [dv for dv in self._devices if isinstance(dv, INetworkable)]
+
+
+# =====================================================================
+# KIỂM THỬ
+# =====================================================================
+def expectError(testName: str, func, *args) -> None:
+    """Chạy func(*args), báo PASS nếu ném ngoại lệ, FAIL nếu không."""
+    try:
+        func(*args)
+        print(f"  [FAIL] {testName}: không ném lỗi")
+    except Exception as e:
+        print(f"  [PASS] {testName} -> {type(e).__name__}: {e}")
+
+
+if __name__ == "__main__":
+    print(f"(Năm hiện tại dùng để tính tuổi thiết bị: {_currentYear()})")
+
+    # 2 máy tính, 1 máy có GPU rời
+    computer1 = Computer("PC01", "Hp ZBook", 2025, 25000000, DeviceStatus.ACTIVE, 32, "Intel Core i7", True)
+    computer2 = Computer("PC02", "Hp 14", 2020, 15000000, DeviceStatus.ACTIVE, 16, "Intel Core i5", False)
+
+    # 2 máy in, 1 máy đã in > 100.000 trang (máy in mạng, in màu)
+    printer1 = Printer("PR01", "Canon LBP2900", 2015, 4000000, DeviceStatus.ACTIVE, "laser", 50000, False)
+    printer2 = NetworkPrinter("PR02", "Canon Color Printer", 2021, 6000000, DeviceStatus.UNDER_MAINTENANCE,
+                              "laser", 120000, True)
+
+    # 1 máy chiếu, bóng đèn đã dùng > 3.000 giờ
+    projector1 = Projector("PJ01", "Sony Projector", 2020, 12000000, DeviceStatus.ACTIVE, 3500, 3500)
+
+    roomA = LabRoom("P101", "Lab OOP", 30)
+    roomB = LabRoom("P102", "Lab DTB", 25)
+    rooms = [roomA, roomB]
+
+    # 1. Thêm thiết bị vào phòng
+    print("\n--- 1. Thêm thiết bị vào phòng ---")
+    for dv in (computer1, computer2, printer1):
+        roomA.AddDevice(dv)
+    for dv in (printer2, projector1):
+        roomB.AddDevice(dv)
+    print("Thêm thiết bị thành công!")
+
+    # 2. Thêm thiết bị trùng mã
+    print("\n--- 2. Kiểm tra thêm thiết bị trùng mã ---")
+    try:
+        roomA.AddDevice(Computer("PC01", "Duplicate PC", 2025, 10000000, DeviceStatus.ACTIVE, 16, "Intel i5", False))
+    except ValueError as e:
+        print(f"Lỗi: {e}")
+
+    # 3. Danh sách thiết bị từng phòng
+    for room in rooms:
+        print(f"\n--- 3. Danh sách thiết bị phòng {room.roomId} ({room.roomName}) ---")
+        for dv in room.devices:
+            print(dv)
+
+    # 4. Tổng chi phí bảo trì (đa hình qua Device)
+    print("\n--- 4. Tổng chi phí bảo trì dự kiến ---")
+    for room in rooms:
+        for dv in room.devices:
+            print(f"  {dv.id} ({type(dv).__name__}): {dv.CalculateAnnualMaintenanceCost():,.0f}")
+        print(f"Phòng {room.roomId}: {room.CalculateAnnualMaintenanceCost():,.0f} VNĐ")
+
+    # 5. Thiết bị cần bảo trì
+    print("\n--- 5. Thiết bị cần bảo trì ---")
+    for room in rooms:
+        print(f"Phòng {room.roomId}:")
+        for dv in room.GetDevicesRequiringMaintenance():
+            print(f"- {dv.name} (Mã: {dv.id}, Trạng thái: {dv.status.name}, Tuổi: {dv.age} năm)")
+
+    # 6 & 7. Kết nối mạng: tự lọc thiết bị thực thi INetworkable (đa hình qua interface)
+    print("\n--- 6 & 7. Kết nối mạng qua INetworkable ---")
+    ipSuffix = 11
+    for room in rooms:
+        for dv in room.devices:
+            if isinstance(dv, INetworkable):
+                dv.Connect(f"192.168.1.{ipSuffix}")
+                ipSuffix += 1
+                print(f"{dv.name}: kết nối IP {dv.IpAddress} (IsConnected = {dv.IsConnected})")
+            else:
+                print(f"{dv.name}: không hỗ trợ kết nối mạng")
+
+    print("\nNgắt kết nối PC01:")
+    computer1.Disconnect()
+    print(f"PC01 IsConnected = {computer1.IsConnected}, IP = {computer1.IpAddress}")
+
+    # 8. Kiểm thử biên và lỗi
+    print("\n--- 8. Kiểm thử biên và lỗi ---")
+    expectError("Mã thiết bị rỗng", Projector, "  ", "X", 2020, 1000, DeviceStatus.ACTIVE, 100, 0)
+    expectError("Tên thiết bị rỗng", Projector, "PJ09", "", 2020, 1000, DeviceStatus.ACTIVE, 100, 0)
+    expectError("Giá mua = 0", Projector, "PJ09", "X", 2020, 0, DeviceStatus.ACTIVE, 100, 0)
+    expectError("Năm sử dụng ở tương lai", Projector, "PJ09", "X", _currentYear() + 1, 1000, DeviceStatus.ACTIVE, 100, 0)
+    expectError("Trạng thái sai kiểu", Projector, "PJ09", "X", 2020, 1000, "ACTIVE", 100, 0)
+    expectError("Số trang in âm", Printer, "PR09", "X", 2020, 1000, DeviceStatus.ACTIVE, "laser", -5, False)
+    expectError("Thêm None vào phòng", roomA.AddDevice, None)
+    expectError("Kết nối IP rỗng", computer1.Connect, "")
+    expectError("Kết nối lại khi đang kết nối", computer2.Connect, "192.168.1.99")
+    print(f"  Máy in thường có phải INetworkable? {isinstance(printer1, INetworkable)} (mong đợi: False)")
+    print(f"  Xóa thiết bị PR01: {roomA.RemoveDevice('PR01')} | Xóa mã không tồn tại: {roomA.RemoveDevice('XX')}")
