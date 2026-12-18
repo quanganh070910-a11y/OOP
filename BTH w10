@@ -1,0 +1,386 @@
+"""
+/****************************************
+Mã sinh viên: 202418843
+Họ tên: Dương Quang Anh
+****************************************/
+
+Bài thực hành - Design Patterns trong nhà thông minh.
+- Interface: IDevice (bật/tắt), ILockable (khóa/mở khóa), IDimmable (chỉnh độ sáng).
+- BaseDevice: lớp trừu tượng cài đặt sẵn phần chung của IDevice.
+- SmartLight, SmartFan, SmartDoor: thiết bị cụ thể.
+- Factory Pattern: DeviceFactory tạo thiết bị theo tên loại.
+- Singleton Pattern: HomeConfiguration chỉ có một thể hiện duy nhất.
+- Facade Pattern: SmartHomeFacade gom nhiều thao tác thành một kịch bản (đi làm, đi ngủ, về nhà).
+"""
+
+from abc import ABC, abstractmethod
+from threading import Lock, Thread
+
+
+# =====================================================================
+# INTERFACE
+# =====================================================================
+class IDevice(ABC):
+    """Thiết bị bật/tắt được."""
+
+    @property
+    @abstractmethod
+    def name(self) -> str:
+        pass
+
+    @property
+    @abstractmethod
+    def isOn(self) -> bool:
+        pass
+
+    @abstractmethod
+    def TurnOn(self) -> None:
+        pass
+
+    @abstractmethod
+    def TurnOff(self) -> None:
+        pass
+
+
+class ILockable(ABC):
+    """Thiết bị khóa/mở khóa được."""
+
+    @property
+    @abstractmethod
+    def isLocked(self) -> bool:
+        pass
+
+    @abstractmethod
+    def Lock(self) -> None:
+        pass
+
+    @abstractmethod
+    def Unlock(self) -> None:
+        pass
+
+
+class IDimmable(ABC):
+    """Thiết bị chỉnh được độ sáng (0-100%)."""
+
+    @property
+    @abstractmethod
+    def brightness(self) -> int:
+        pass
+
+    @abstractmethod
+    def SetBrightness(self, level: int) -> None:
+        pass
+
+
+# =====================================================================
+# LỚP CƠ SỞ TRỪU TƯỢNG: cài đặt chung cho IDevice, tránh lặp code
+# =====================================================================
+class BaseDevice(IDevice):
+    """Phần chung của mọi thiết bị: tên, trạng thái bật/tắt, in nhật ký."""
+
+    def __init__(self, name: str):
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Tên thiết bị không được rỗng.")
+        self._name = name.strip()
+        self._isOn = False
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def isOn(self) -> bool:
+        return self._isOn
+
+    @abstractmethod
+    def GetDeviceType(self) -> str:
+        """Tên loại thiết bị (lớp con tự cài đặt)."""
+        pass
+
+    def TurnOn(self) -> None:
+        self._isOn = True
+        print(f"   {self._name}: ON")
+
+    def TurnOff(self) -> None:
+        self._isOn = False
+        print(f"   {self._name}: OFF")
+
+    def __str__(self) -> str:
+        return f"[{self.GetDeviceType()}] {self._name} - {'ON' if self._isOn else 'OFF'}"
+
+
+# =====================================================================
+# CÁC THIẾT BỊ CỤ THỂ
+# =====================================================================
+class SmartLight(BaseDevice, IDimmable):
+    """Đèn thông minh: bật/tắt và chỉnh độ sáng."""
+
+    def __init__(self, name: str):
+        super().__init__(name)
+        self._brightness = 100
+
+    @property
+    def brightness(self) -> int:
+        return self._brightness
+
+    def GetDeviceType(self) -> str:
+        return "Light"
+
+    def SetBrightness(self, level: int) -> None:
+        if not isinstance(level, int) or isinstance(level, bool) or not (0 <= level <= 100):
+            raise ValueError("Độ sáng phải là số nguyên từ 0 đến 100.")
+        self._brightness = level
+        print(f"   {self.name}: độ sáng {level}%")
+
+
+class SmartFan(BaseDevice):
+    """Quạt thông minh: chỉ bật/tắt."""
+
+    def GetDeviceType(self) -> str:
+        return "Fan"
+
+
+class SmartDoor(BaseDevice, ILockable):
+    """Cửa thông minh: bật/tắt (nguồn khóa điện tử) và khóa/mở khóa."""
+
+    def __init__(self, name: str):
+        super().__init__(name)
+        self._isLocked = False
+
+    @property
+    def isLocked(self) -> bool:
+        return self._isLocked
+
+    def GetDeviceType(self) -> str:
+        return "Door"
+
+    def Lock(self) -> None:
+        self._isLocked = True
+        print(f"   {self.name}: LOCKED")
+
+    def Unlock(self) -> None:
+        self._isLocked = False
+        print(f"   {self.name}: UNLOCKED")
+
+
+# =====================================================================
+# FACTORY PATTERN
+# =====================================================================
+class DeviceFactory:
+    """
+    Tạo thiết bị theo tên loại, bên gọi không cần biết lớp cụ thể.
+    Có thể đăng ký thêm loại mới bằng Register() mà không sửa code Create() (nguyên lý đóng/mở).
+    """
+
+    _registry: dict[str, type] = {
+        "light": SmartLight,
+        "fan": SmartFan,
+        "door": SmartDoor,
+    }
+
+    @classmethod
+    def Register(cls, deviceType: str, deviceClass: type) -> None:
+        """Đăng ký một loại thiết bị mới (phải là lớp con của BaseDevice)."""
+        if not isinstance(deviceType, str) or not deviceType.strip():
+            raise ValueError("Tên loại thiết bị không được rỗng.")
+        if not isinstance(deviceClass, type) or not issubclass(deviceClass, BaseDevice):
+            raise TypeError("Lớp đăng ký phải kế thừa BaseDevice.")
+        cls._registry[deviceType.strip().lower()] = deviceClass
+
+    @classmethod
+    def SupportedTypes(cls) -> list[str]:
+        return sorted(cls._registry)
+
+    @classmethod
+    def Create(cls, deviceType: str, name: str) -> IDevice:
+        """Tạo thiết bị; không phân biệt hoa thường, bỏ khoảng trắng thừa."""
+        if not isinstance(deviceType, str):
+            raise ValueError("Loại thiết bị phải là chuỗi.")
+        deviceClass = cls._registry.get(deviceType.strip().lower())
+        if deviceClass is None:
+            raise ValueError(f"Loại thiết bị không hỗ trợ: '{deviceType}'. "
+                             f"Hỗ trợ: {', '.join(cls.SupportedTypes())}")
+        return deviceClass(name)
+
+
+# =====================================================================
+# SINGLETON PATTERN
+# =====================================================================
+class HomeConfiguration:
+    """
+    Cấu hình chung của ngôi nhà, chỉ có MỘT thể hiện trong toàn chương trình.
+    - Gọi HomeConfiguration() hay HomeConfiguration.Instance() đều trả về cùng một đối tượng.
+    - Dùng Lock để an toàn khi nhiều luồng cùng tạo lần đầu.
+    """
+
+    _instance = None
+    _lock = Lock()
+
+    def __new__(cls):
+        if cls._instance is None:                     # kiểm tra nhanh, không cần khóa
+            with cls._lock:
+                if cls._instance is None:             # kiểm tra lại trong khóa (double-checked locking)
+                    instance = super().__new__(cls)
+                    instance._homeName = "My Home"
+                    instance._nightLightLevel = 30
+                    cls._instance = instance
+        return cls._instance
+
+    @classmethod
+    def Instance(cls) -> "HomeConfiguration":
+        return cls()
+
+    @property
+    def HomeName(self) -> str:
+        return self._homeName
+
+    @HomeName.setter
+    def HomeName(self, value: str) -> None:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("Tên nhà không được rỗng.")
+        self._homeName = value.strip()
+
+    @property
+    def NightLightLevel(self) -> int:
+        return self._nightLightLevel
+
+    @NightLightLevel.setter
+    def NightLightLevel(self, value: int) -> None:
+        if not isinstance(value, int) or isinstance(value, bool) or not (0 <= value <= 100):
+            raise ValueError("Độ sáng đèn ngủ phải là số nguyên từ 0 đến 100.")
+        self._nightLightLevel = value
+
+
+# =====================================================================
+# FACADE PATTERN
+# =====================================================================
+class SmartHomeFacade:
+    """
+    Giao diện đơn giản cho các kịch bản trong nhà.
+    Bên gọi chỉ cần GoToWork() / GoToSleep() / ComeHome(), không cần biết từng thiết bị.
+    """
+
+    def __init__(self, light: IDevice, fan: IDevice, door: ILockable):
+        if not isinstance(light, IDevice) or not isinstance(fan, IDevice):
+            raise TypeError("light và fan phải là IDevice.")
+        if not isinstance(door, ILockable):
+            raise TypeError("door phải là ILockable.")
+        self._light = light
+        self._fan = fan
+        self._door = door
+
+    def GoToWork(self) -> None:
+        """Đi làm: tắt đèn, tắt quạt, khóa cửa."""
+        self._light.TurnOff()
+        self._fan.TurnOff()
+        self._door.Lock()
+
+    def GoToSleep(self) -> None:
+        """Đi ngủ: tắt quạt, khóa cửa, bật đèn ngủ theo độ sáng trong cấu hình chung."""
+        self._fan.TurnOff()
+        self._door.Lock()
+        self._light.TurnOn()
+        level = HomeConfiguration.Instance().NightLightLevel
+        if isinstance(self._light, IDimmable):
+            self._light.SetBrightness(level)
+
+    def ComeHome(self) -> None:
+        """Về nhà: mở khóa cửa, bật đèn sáng tối đa, bật quạt."""
+        self._door.Unlock()
+        self._light.TurnOn()
+        if isinstance(self._light, IDimmable):
+            self._light.SetBrightness(100)
+        self._fan.TurnOn()
+
+
+# =====================================================================
+# KIỂM THỬ
+# =====================================================================
+results = {"pass": 0, "fail": 0}
+
+
+def check(testName: str, actual, expected) -> None:
+    ok = actual == expected
+    results["pass" if ok else "fail"] += 1
+    print(f"  [{'PASS' if ok else 'FAIL'}] {testName}: {actual}" + ("" if ok else f" (kỳ vọng {expected})"))
+
+
+def expectError(testName: str, expectedType, func, *args) -> None:
+    try:
+        func(*args)
+        results["fail"] += 1
+        print(f"  [FAIL] {testName}: không ném lỗi")
+    except expectedType as e:
+        results["pass"] += 1
+        print(f"  [PASS] {testName} -> {type(e).__name__}: {e}")
+    except Exception as e:
+        results["fail"] += 1
+        print(f"  [FAIL] {testName}: ném sai loại {type(e).__name__}: {e}")
+
+
+def main() -> None:
+    print("=== 1. FACTORY PATTERN ===")
+    light = DeviceFactory.Create("light", "Living room light")
+    fan = DeviceFactory.Create("  FAN ", "Living room fan")        # không phân biệt hoa thường, khoảng trắng
+    door = DeviceFactory.Create("Door", "Main door")
+    for device in (light, fan, door):
+        print("  ", device)
+    check("Factory tạo đúng lớp SmartLight", type(light).__name__, "SmartLight")
+    check("Factory tạo đúng lớp SmartFan", type(fan).__name__, "SmartFan")
+    check("Cửa là ILockable", isinstance(door, ILockable), True)
+    check("Quạt không phải ILockable", isinstance(fan, ILockable), False)
+    check("Mỗi lần Create là một đối tượng mới", DeviceFactory.Create("fan", "A") is DeviceFactory.Create("fan", "A"), False)
+    expectError("Loại không hỗ trợ 'tv'", ValueError, DeviceFactory.Create, "tv", "TV")
+    expectError("Loại thiết bị None", ValueError, DeviceFactory.Create, None, "X")
+    expectError("Tên thiết bị rỗng", ValueError, DeviceFactory.Create, "light", "  ")
+
+    class SmartHeater(BaseDevice):                                   # mở rộng không sửa Factory
+        def GetDeviceType(self) -> str:
+            return "Heater"
+    DeviceFactory.Register("heater", SmartHeater)
+    check("Đăng ký và tạo loại mới 'heater'", type(DeviceFactory.Create("heater", "Bath heater")).__name__, "SmartHeater")
+    expectError("Đăng ký lớp không kế thừa BaseDevice", TypeError, DeviceFactory.Register, "x", str)
+
+    print("\n=== 2. SINGLETON PATTERN ===")
+    c1, c2 = HomeConfiguration(), HomeConfiguration.Instance()
+    check("c1 is c2", c1 is c2, True)
+    check("Độ sáng đèn ngủ mặc định", c1.NightLightLevel, 30)
+    c1.HomeName = "Nhà của Quang Anh"
+    check("Đổi tên qua c1, đọc qua c2", c2.HomeName, "Nhà của Quang Anh")
+    created = []
+    threads = [Thread(target=lambda: created.append(HomeConfiguration())) for _ in range(20)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    check("20 luồng cùng tạo -> 1 đối tượng duy nhất", len({id(obj) for obj in created}), 1)
+    expectError("Độ sáng đèn ngủ 150", ValueError, setattr, c1, "NightLightLevel", 150)
+    expectError("Tên nhà rỗng", ValueError, setattr, c1, "HomeName", "")
+    check("Cấu hình giữ nguyên sau lỗi", c1.NightLightLevel, 30)
+
+    print("\n=== 3. FACADE PATTERN ===")
+    facade = SmartHomeFacade(light, fan, door)
+
+    print("--- ComeHome ---")
+    facade.ComeHome()
+    check("Về nhà: đèn bật, quạt bật, cửa mở", (light.isOn, fan.isOn, door.isLocked), (True, True, False))
+    check("Về nhà: độ sáng 100%", light.brightness, 100)
+
+    print("--- GoToWork ---")
+    facade.GoToWork()
+    check("Đi làm: đèn tắt, quạt tắt, cửa khóa", (light.isOn, fan.isOn, door.isLocked), (False, False, True))
+
+    print("--- GoToSleep (đổi đèn ngủ còn 20% qua Singleton) ---")
+    HomeConfiguration.Instance().NightLightLevel = 20
+    facade.GoToSleep()
+    check("Đi ngủ: đèn bật, quạt tắt, cửa khóa", (light.isOn, fan.isOn, door.isLocked), (True, False, True))
+    check("Đi ngủ: đèn dùng độ sáng từ cấu hình chung", light.brightness, 20)
+
+    expectError("Facade nhận quạt làm cửa", TypeError, SmartHomeFacade, light, fan, fan)
+    expectError("Độ sáng đèn 101", ValueError, light.SetBrightness, 101)
+
+    print(f"\nTỔNG KẾT: {results['pass']} PASS / {results['fail']} FAIL")
+
+
+if __name__ == "__main__":
+    main()
