@@ -1,0 +1,368 @@
+"""
+/****************************************
+Mã sinh viên: 202418843
+Họ tên: Dương Quang Anh
+****************************************/
+
+Bài thực hành - Hệ thống tính bảng lương nhân sự.
+- Employee: lớp trừu tượng cho mọi nhân sự (quản lý thưởng, định nghĩa giao diện tính lương).
+- SalariedEmployee, HourlyEmployee, SalesEmployee: ba loại nhân sự với công thức lương riêng.
+- Payroll: bảng lương một kỳ, chứa nhiều Employee (kết tập).
+
+Python không có nạp chồng (overload) thật, nên:
+- Nạp chồng constructor được mô phỏng bằng tham số mặc định.
+- Nạp chồng addBonus được mô phỏng bằng *args (1, 2 hoặc 3 tham số).
+"""
+
+from abc import ABC, abstractmethod
+
+STANDARD_HOURS = 160        # Số giờ chuẩn mỗi tháng
+OVERTIME_RATE = 1.5         # Hệ số giờ làm thêm
+MAX_HOURS = 250             # Số giờ làm tối đa
+MAX_COMMISSION_RATE = 0.3   # Tỷ lệ hoa hồng tối đa
+MAX_BONUS_RATE = 0.5        # Tỷ lệ thưởng tối đa
+
+
+def _isNumber(value) -> bool:
+    """True nếu value là số (int/float), không tính bool."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+# =====================================================================
+# LỚP TRỪU TƯỢNG
+# =====================================================================
+class Employee(ABC):
+    """
+    Lớp trừu tượng cho mọi nhân sự.
+
+    Bất biến:
+    - employeeId, fullName, department khác rỗng.
+    - monthlyBonus >= 0 (chỉ tăng thêm số dương hoặc đặt lại về 0).
+    """
+
+    def __init__(self, employeeId, fullName, department="Unassigned"):
+        self._employeeId = str(employeeId).strip()
+        self._fullName = str(fullName).strip()
+        self._department = str(department).strip()
+        self._monthlyBonus = 0.0
+
+        if not self._employeeId:
+            raise ValueError("Mã nhân sự không được rỗng.")
+        if not self._fullName:
+            raise ValueError("Họ tên không được rỗng.")
+        if not self._department:
+            raise ValueError("Phòng ban không được rỗng.")
+
+    # ----- Thuộc tính chỉ đọc -----
+    @property
+    def id(self) -> str:
+        return self._employeeId
+
+    @property
+    def fullName(self) -> str:
+        return self._fullName
+
+    @property
+    def department(self) -> str:
+        return self._department
+
+    @property
+    def monthlyBonus(self) -> float:
+        return self._monthlyBonus
+
+    def addBonus(self, *args) -> None:
+        """
+        Cộng thưởng tháng. Ba phiên bản (mô phỏng nạp chồng):
+        - addBonus(amount)
+        - addBonus(amount, reason)
+        - addBonus(rate, referenceAmount, reason): thưởng = rate * referenceAmount
+        """
+        if len(args) == 1:
+            amount = args[0]
+        elif len(args) == 2:
+            amount, reason = args[0], str(args[1]).strip()
+            if not reason:
+                raise ValueError("Lý do không được rỗng.")
+        elif len(args) == 3:
+            rate, refAmount, reason = args[0], args[1], str(args[2]).strip()
+            if not _isNumber(rate) or not _isNumber(refAmount):
+                raise TypeError("Tỷ lệ và giá trị tham chiếu phải là số.")
+            if not (0 < rate <= MAX_BONUS_RATE):
+                raise ValueError(f"Tỷ lệ thưởng phải > 0 và <= {MAX_BONUS_RATE}")
+            if refAmount <= 0:
+                raise ValueError("Giá trị tham chiếu phải > 0")
+            if not reason:
+                raise ValueError("Lý do không được rỗng.")
+            amount = rate * refAmount
+        else:
+            raise TypeError("Sai số lượng tham số cho hàm addBonus (cần 1, 2 hoặc 3).")
+
+        if not _isNumber(amount):
+            raise TypeError("Số tiền thưởng phải là số.")
+        if amount <= 0:
+            raise ValueError("Số tiền thưởng phải > 0")
+
+        self._monthlyBonus += amount
+
+    def resetBonus(self) -> None:
+        """Đặt lại thưởng về 0 khi sang kỳ lương mới."""
+        self._monthlyBonus = 0.0
+
+    @abstractmethod
+    def calculateGrossPay(self) -> float:
+        """Tổng thu nhập trong tháng (mỗi lớp con tự cài đặt)."""
+        pass
+
+    @abstractmethod
+    def getEmployeeType(self) -> str:
+        """Tên loại nhân sự."""
+        pass
+
+    def __str__(self) -> str:
+        return (f"[{self.getEmployeeType()}] ID: {self._employeeId} | Tên: {self._fullName} | "
+                f"Phòng: {self._department} | Thưởng: {self._monthlyBonus:,.0f} | "
+                f"Thu nhập: {self.calculateGrossPay():,.0f}")
+
+    def displayPayrollInfo(self) -> None:
+        print(self)
+
+
+# =====================================================================
+# CÁC LỚP DẪN XUẤT
+# =====================================================================
+class SalariedEmployee(Employee):
+    """Nhân viên lương tháng: lương + phụ cấp trách nhiệm + thưởng."""
+
+    def __init__(self, employeeId, fullName, department="Unassigned",
+                 monthlySalary=0.0, responsibilityAllowance=0.0):
+        super().__init__(employeeId, fullName, department)
+        self._monthlySalary = float(monthlySalary)
+        self._responsibilityAllowance = float(responsibilityAllowance)
+
+        if self._monthlySalary < 0 or self._responsibilityAllowance < 0:
+            raise ValueError("Lương và phụ cấp không được âm.")
+
+    def calculateGrossPay(self) -> float:
+        return self._monthlySalary + self._responsibilityAllowance + self._monthlyBonus
+
+    def getEmployeeType(self) -> str:
+        return "Salaried"
+
+
+class HourlyEmployee(Employee):
+    """Nhân viên theo giờ: giờ vượt 160 được nhân hệ số 1,5."""
+
+    def __init__(self, employeeId, fullName, department="Unassigned", hourlyRate=0.0, workedHours=0.0):
+        super().__init__(employeeId, fullName, department)
+        self._hourlyRate = float(hourlyRate)
+        self._workedHours = float(workedHours)
+
+        if self._hourlyRate < 0:
+            raise ValueError("Đơn giá giờ không được âm.")
+        if not (0 <= self._workedHours <= MAX_HOURS):
+            raise ValueError(f"Số giờ làm phải từ 0 đến {MAX_HOURS}.")
+
+    def calculateGrossPay(self) -> float:
+        normalHours = min(self._workedHours, STANDARD_HOURS)
+        overtimeHours = max(0.0, self._workedHours - STANDARD_HOURS)
+        basePay = normalHours * self._hourlyRate + overtimeHours * self._hourlyRate * OVERTIME_RATE
+        return basePay + self._monthlyBonus
+
+    def getEmployeeType(self) -> str:
+        return "Hourly"
+
+
+class SalesEmployee(Employee):
+    """Nhân viên kinh doanh: lương cơ bản + doanh số * tỷ lệ hoa hồng + thưởng."""
+
+    def __init__(self, employeeId, fullName, department="Unassigned",
+                 baseSalary=0.0, salesRevenue=0.0, commissionRate=0.0):
+        super().__init__(employeeId, fullName, department)
+        self._baseSalary = float(baseSalary)
+        self._salesRevenue = float(salesRevenue)
+        self._commissionRate = float(commissionRate)
+
+        if self._baseSalary < 0 or self._salesRevenue < 0:
+            raise ValueError("Lương cơ bản và doanh số không được âm.")
+        if not (0 <= self._commissionRate <= MAX_COMMISSION_RATE):
+            raise ValueError(f"Tỷ lệ hoa hồng phải từ 0 đến {MAX_COMMISSION_RATE}.")
+
+    @property
+    def salesRevenue(self) -> float:
+        return self._salesRevenue
+
+    def updateSales(self, additionalRevenue) -> None:
+        """Cộng thêm doanh số trong kỳ (không nhận số âm)."""
+        if not _isNumber(additionalRevenue):
+            raise TypeError("Doanh số thêm phải là số.")
+        if additionalRevenue < 0:
+            raise ValueError("Doanh số thêm không được âm.")
+        self._salesRevenue += additionalRevenue
+
+    def calculateGrossPay(self) -> float:
+        return self._baseSalary + self._salesRevenue * self._commissionRate + self._monthlyBonus
+
+    def getEmployeeType(self) -> str:
+        return "Sales"
+
+
+# =====================================================================
+# KẾT TẬP: Payroll chứa nhiều Employee
+# =====================================================================
+class Payroll:
+    """
+    Bảng lương của một kỳ.
+    Bất biến: không có hai nhân sự trùng mã; mọi phần tử đều là Employee.
+    """
+
+    def __init__(self, period):
+        if not str(period).strip():
+            raise ValueError("Kỳ lương không được rỗng.")
+        self._period = str(period).strip()
+        self._employees: list[Employee] = []
+
+    @property
+    def period(self) -> str:
+        return self._period
+
+    @property
+    def employees(self) -> list[Employee]:
+        """Trả về bản sao để bên ngoài không sửa trực tiếp danh sách."""
+        return list(self._employees)
+
+    def addEmployee(self, employee: Employee) -> None:
+        """Thêm nhân sự; ném lỗi nếu None, sai kiểu hoặc trùng mã."""
+        if employee is None:
+            raise ValueError("Không chấp nhận nhân sự None.")
+        if not isinstance(employee, Employee):
+            raise TypeError("Chỉ được thêm đối tượng kiểu Employee.")
+        if self.findEmployee(employee.id) is not None:
+            raise ValueError(f"Nhân sự mã {employee.id} đã tồn tại trong bảng lương.")
+        self._employees.append(employee)
+
+    def findEmployee(self, employeeId) -> Employee | None:
+        for emp in self._employees:
+            if emp.id == employeeId:
+                return emp
+        return None
+
+    def calculateTotalPayroll(self) -> float:
+        """Đa hình: gọi calculateGrossPay() của từng loại nhân sự."""
+        return sum(emp.calculateGrossPay() for emp in self._employees)
+
+    def calculatePayrollByDepartment(self, department) -> float:
+        return sum(emp.calculateGrossPay() for emp in self._employees if emp.department == department)
+
+    def findHighestPaidEmployee(self) -> Employee | None:
+        if not self._employees:
+            return None
+        return max(self._employees, key=lambda emp: emp.calculateGrossPay())
+
+    def displayPayroll(self) -> None:
+        print(f"\n--- BẢNG LƯƠNG KỲ: {self._period} ---")
+        if not self._employees:
+            print("Danh sách trống.")
+            return
+        for emp in self._employees:
+            emp.displayPayrollInfo()
+        print("-" * 40)
+
+
+# =====================================================================
+# KIỂM THỬ
+# =====================================================================
+results = {"pass": 0, "fail": 0}
+
+
+def checkEqual(testName: str, actual, expected) -> None:
+    """So sánh kết quả thực tế với kỳ vọng."""
+    ok = abs(actual - expected) < 1e-6 if _isNumber(actual) and _isNumber(expected) else actual == expected
+    results["pass" if ok else "fail"] += 1
+    shown = f"{actual:,.0f}" if _isNumber(actual) else actual
+    print(f"  [{'PASS' if ok else 'FAIL'}] {testName}: {shown}" + ("" if ok else f" (kỳ vọng {expected})"))
+
+
+def expectError(testName: str, expectedType, func, *args) -> None:
+    """Kiểm tra func(*args) ném đúng loại ngoại lệ expectedType."""
+    try:
+        func(*args)
+        results["fail"] += 1
+        print(f"  [FAIL] {testName}: không ném lỗi")
+    except expectedType as e:
+        results["pass"] += 1
+        print(f"  [PASS] {testName} -> {type(e).__name__}: {e}")
+    except Exception as e:
+        results["fail"] += 1
+        print(f"  [FAIL] {testName}: ném sai loại {type(e).__name__}: {e}")
+
+
+def runTests() -> None:
+    payroll = Payroll("2026-09")
+
+    print("[1] KIỂM THỬ THEO DỮ LIỆU ĐỀ BÀI")
+    e1 = SalariedEmployee("E001", "Nguyễn Minh An", "Đào tạo", 15000000, 2000000)
+    e1.addBonus(1000000)                                   # Phiên bản 1: số tiền cố định
+    e2 = HourlyEmployee("E002", "Trần Thu Bình", "Hỗ trợ", 100000, 150)
+    e2.addBonus(500000, "Thưởng chuyên cần")               # Phiên bản 2: số tiền + lý do
+    e3 = HourlyEmployee("E003", "Lê Hoàng Chi", "Hỗ trợ", 100000, 170)
+    e4 = SalesEmployee("E004", "Phạm Quốc Dũng", "Kinh doanh", 8000000, 200000000, 0.05)
+    e4.addBonus(0.02, 50000000, "Thưởng đạt mốc quý")      # Phiên bản 3: tỷ lệ
+    for emp in (e1, e2, e3, e4):
+        payroll.addEmployee(emp)
+
+    payroll.displayPayroll()
+    checkEqual("Thu nhập E001 (Salaried)", e1.calculateGrossPay(), 18000000)
+    checkEqual("Thu nhập E002 (Hourly 150h)", e2.calculateGrossPay(), 15500000)
+    checkEqual("Thu nhập E003 (Hourly 170h, 10h làm thêm)", e3.calculateGrossPay(), 17500000)
+    checkEqual("Thu nhập E004 (Sales)", e4.calculateGrossPay(), 19000000)
+    checkEqual("Tổng bảng lương", payroll.calculateTotalPayroll(), 70000000)
+    checkEqual("Tổng phòng Hỗ trợ", payroll.calculatePayrollByDepartment("Hỗ trợ"), 33000000)
+    checkEqual("Tổng phòng không tồn tại", payroll.calculatePayrollByDepartment("Không có"), 0)
+    checkEqual("Người thu nhập cao nhất", payroll.findHighestPaidEmployee().id, "E004")
+
+    print("\n[2] KIỂM THỬ GIÁ TRỊ BIÊN HỢP LỆ")
+    checkEqual("Hourly đúng 160h (không làm thêm)",
+               HourlyEmployee("B01", "Biên", "IT", 100000, 160).calculateGrossPay(), 16000000)
+    checkEqual("Hourly đúng 250h (tối đa)",
+               HourlyEmployee("B02", "Biên", "IT", 100000, 250).calculateGrossPay(), 29500000)
+    checkEqual("Hourly 0h", HourlyEmployee("B03", "Biên", "IT", 100000, 0).calculateGrossPay(), 0)
+    checkEqual("Hoa hồng đúng 0.3",
+               SalesEmployee("B04", "Biên", "IT", 0, 1000000, 0.3).calculateGrossPay(), 300000)
+    b5 = SalariedEmployee("B05", "Biên", "IT", 1000000)
+    b5.addBonus(0.5, 1000000, "Tỷ lệ tối đa")
+    checkEqual("Thưởng tỷ lệ đúng 0.5", b5.monthlyBonus, 500000)
+    checkEqual("Phòng ban mặc định", SalariedEmployee("B06", "Biên").department, "Unassigned")
+    checkEqual("Bảng lương rỗng - người cao nhất", Payroll("2026-10").findHighestPaidEmployee(), None)
+
+    print("\n[3] KIỂM THỬ CÁC CHỨC NĂNG KHÁC")
+    e4.updateSales(20000000)
+    checkEqual("E004 sau khi cộng 20 triệu doanh số", e4.calculateGrossPay(), 20000000)
+    e1.resetBonus()
+    checkEqual("E001 sau khi resetBonus", e1.calculateGrossPay(), 17000000)
+    checkEqual("Tìm nhân sự không tồn tại", payroll.findEmployee("E999"), None)
+
+    print("\n[4] KIỂM THỬ LỖI")
+    expectError("Thêm nhân sự trùng mã", ValueError, payroll.addEmployee, e1)
+    expectError("Thêm None vào bảng lương", ValueError, payroll.addEmployee, None)
+    expectError("Mã nhân sự rỗng", ValueError, SalariedEmployee, "", "Test", "IT", 100)
+    expectError("Họ tên rỗng", ValueError, SalariedEmployee, "E010", "  ", "IT", 100)
+    expectError("Lương âm", ValueError, SalariedEmployee, "E005", "Test", "IT", -10)
+    expectError("Thưởng âm", ValueError, e1.addBonus, -5000)
+    expectError("Thưởng = 0", ValueError, e1.addBonus, 0)
+    expectError("Thưởng là chuỗi", TypeError, e1.addBonus, "1000")
+    expectError("Giờ làm âm", ValueError, HourlyEmployee, "E006", "Test", "IT", 100, -5)
+    expectError("Giờ làm 251 (vượt 250)", ValueError, HourlyEmployee, "E007", "Test", "IT", 100, 251)
+    expectError("Hoa hồng âm", ValueError, SalesEmployee, "E008", "Test", "IT", 100, 100, -0.1)
+    expectError("Hoa hồng 0.31 (vượt 0.3)", ValueError, SalesEmployee, "E009", "Test", "IT", 100, 100, 0.31)
+    expectError("Thưởng tỷ lệ 0.6 (vượt 0.5)", ValueError, e4.addBonus, 0.6, 1000, "Lý do")
+    expectError("Thưởng tỷ lệ, giá trị tham chiếu = 0", ValueError, e4.addBonus, 0.1, 0, "Lý do")
+    expectError("Thưởng có lý do rỗng", ValueError, e4.addBonus, 1000, "")
+    expectError("addBonus 4 tham số", TypeError, e4.addBonus, 1, 2, 3, 4)
+    expectError("Doanh số thêm âm", ValueError, e4.updateSales, -1)
+    expectError("Tạo trực tiếp Employee (lớp trừu tượng)", TypeError, Employee, "E011", "Test")
+
+    print(f"\nTỔNG KẾT: {results['pass']} PASS / {results['fail']} FAIL")
+
+
+if __name__ == "__main__":
+    runTests()
