@@ -1,0 +1,470 @@
+"""
+/****************************************
+Mã sinh viên: 202418843
+Họ tên: Dương Quang Anh
+****************************************/
+
+Bài thực hành - Campus Safety Hub: Adapter, Mediator, Observer.
+- Adapter: SmokeSensorAdapter cho cảm biến khói cũ (LegacySmokeDetector, thang 0..1000)
+  dùng được qua giao diện mới ISensor (thang 0..100%).
+- Observer: SensorMonitor đọc cảm biến, so ngưỡng và thông báo cho các IAlertObserver.
+- Mediator: EmergencyMediator điều phối còi, cửa, quạt hút khói; các thiết bị không gọi nhau trực tiếp.
+- EmergencyBridgeObserver nối Observer với Mediator: CRITICAL -> FIRE_DETECTED, về bình thường -> ALL_CLEAR.
+"""
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from enum import Enum
+from typing import List, Optional
+import datetime
+
+
+class AlertSeverity(Enum):
+    """Mức độ cảnh báo (NORMAL dùng cho thông báo đã trở lại bình thường)."""
+    NORMAL = 0
+    WARNING = 1
+    CRITICAL = 2
+
+
+class EmergencyEvent(Enum):
+    """Mã sự kiện gửi tới Mediator (thay cho chuỗi viết tay dễ gõ sai)."""
+    FIRE_DETECTED = "FIRE_DETECTED"
+    ALL_CLEAR = "ALL_CLEAR"
+
+
+# =====================================================================
+# 1. GIAO DIỆN CẢM BIẾN VÀ DỮ LIỆU CẢNH BÁO
+# =====================================================================
+class ISensor(ABC):
+    """Giao diện cảm biến mà hệ thống mới sử dụng."""
+
+    @abstractmethod
+    def ReadValue(self) -> float:
+        pass
+
+    @abstractmethod
+    def GetUnit(self) -> str:
+        pass
+
+
+@dataclass(frozen=True)
+class AlertEvent:
+    """Dữ liệu một lần cảnh báo; frozen=True nên observer không sửa được."""
+    SensorName: str
+    Value: float
+    Unit: str
+    Severity: AlertSeverity
+    OccurredAt: datetime.datetime
+
+
+# =====================================================================
+# 2. ADAPTER PATTERN
+# =====================================================================
+class LegacySmokeDetector:
+    """
+    Cảm biến khói đời cũ (không được sửa): thang đo 0..1000, giao diện khác ISensor.
+    Giá trị ngoài khoảng bị ép về [0, 1000].
+    """
+
+    def __init__(self, smokeLevel: int):
+        self._smokeLevel = self._clamp(smokeLevel, 0, 1000)
+
+    @staticmethod
+    def _clamp(val: int, minVal: int, maxVal: int) -> int:
+        return max(minVal, min(maxVal, val))
+
+    def GetSmokeLevel(self) -> int:
+        return self._smokeLevel
+
+    def GetDescription(self) -> str:
+        return "Legacy smoke detector"
+
+    def SetSmokeLevel(self, value: int) -> None:
+        self._smokeLevel = self._clamp(value, 0, 1000)
+
+
+class SmokeSensorAdapter(ISensor):
+    """Chuyển LegacySmokeDetector sang ISensor: đổi tên hàm và đổi thang 0..1000 -> 0..100%."""
+
+    SCALE = 10.0
+
+    def __init__(self, legacy: LegacySmokeDetector):
+        if not isinstance(legacy, LegacySmokeDetector):
+            raise TypeError("Adapter cần một LegacySmokeDetector.")
+        self._legacy = legacy
+
+    def ReadValue(self) -> float:
+        return self._legacy.GetSmokeLevel() / self.SCALE
+
+    def GetUnit(self) -> str:
+        return "% smoke"
+
+
+# =====================================================================
+# 3. MEDIATOR PATTERN
+# =====================================================================
+class IEmergencyMediator(ABC):
+    """Hợp đồng của bộ điều phối khẩn cấp."""
+
+    @abstractmethod
+    def Notify(self, sender: object, event: EmergencyEvent) -> None:
+        pass
+
+
+class Alarm:
+    """Còi báo động."""
+
+    def __init__(self):
+        self._isSounding = False
+
+    @property
+    def isSounding(self) -> bool:
+        return self._isSounding
+
+    def SoundAlarm(self) -> None:
+        self._isSounding = True
+        print("   [ALARM] Còi báo động khẩn cấp ĐANG KÊU!")
+
+    def StopAlarm(self) -> None:
+        self._isSounding = False
+        print("   [ALARM] Đã tắt còi báo động.")
+
+
+class DoorController:
+    """Cửa thoát hiểm."""
+
+    def __init__(self):
+        self._isUnlocked = False
+
+    @property
+    def isUnlocked(self) -> bool:
+        return self._isUnlocked
+
+    def UnlockAllDoors(self) -> None:
+        self._isUnlocked = True
+        print("   [DOOR] Đã mở khóa tất cả cửa thoát hiểm!")
+
+    def LockDoors(self) -> None:
+        self._isUnlocked = False
+        print("   [DOOR] Đã khóa cửa.")
+
+
+class VentilationController:
+    """Quạt hút khói."""
+
+    def __init__(self):
+        self._isRunning = False
+
+    @property
+    def isRunning(self) -> bool:
+        return self._isRunning
+
+    def StartExhaust(self) -> None:
+        self._isRunning = True
+        print("   [VENTILATION] Đã bật quạt hút khói.")
+
+    def StopExhaust(self) -> None:
+        self._isRunning = False
+        print("   [VENTILATION] Đã tắt quạt hút khói.")
+
+
+class EmergencyMediator(IEmergencyMediator):
+    """
+    Điều phối Alarm, DoorController, VentilationController theo sự kiện.
+    - FIRE_DETECTED: bật còi, mở cửa, bật quạt (chỉ chạy một lần khi đang khẩn cấp).
+    - ALL_CLEAR: tắt còi, tắt quạt. Cửa vẫn để mở, chỉ khóa lại khi nhân viên xác nhận
+      bằng ResetDoors(), vì tự động khóa cửa sau sự cố cháy là không an toàn.
+    """
+
+    def __init__(self, alarm: Alarm, doorController: DoorController, ventilationController: VentilationController):
+        if alarm is None or doorController is None or ventilationController is None:
+            raise ValueError("Các thiết bị điều khiển không được None.")
+        self._alarm = alarm
+        self._door = doorController
+        self._ventilation = ventilationController
+        self._isEmergencyActive = False
+        self._history: List[EmergencyEvent] = []
+
+    @property
+    def isEmergencyActive(self) -> bool:
+        return self._isEmergencyActive
+
+    @property
+    def history(self) -> List[EmergencyEvent]:
+        """Các sự kiện đã thực sự được xử lý."""
+        return list(self._history)
+
+    def Notify(self, sender: object, event: EmergencyEvent) -> None:
+        if not isinstance(event, EmergencyEvent):
+            raise ValueError(f"Mã sự kiện không hợp lệ: {event!r}")
+
+        if event == EmergencyEvent.FIRE_DETECTED:
+            if self._isEmergencyActive:
+                print("   [MEDIATOR] Đang trong tình trạng khẩn cấp, không kích hoạt lại.")
+                return
+            print("   >>> [MEDIATOR] FIRE_DETECTED -> kích hoạt quy trình khẩn cấp!")
+            self._isEmergencyActive = True
+            self._alarm.SoundAlarm()
+            self._door.UnlockAllDoors()
+            self._ventilation.StartExhaust()
+            self._history.append(event)
+
+        elif event == EmergencyEvent.ALL_CLEAR:
+            if not self._isEmergencyActive:
+                return
+            print("   >>> [MEDIATOR] ALL_CLEAR -> kết thúc báo động (cửa giữ mở chờ xác nhận).")
+            self._isEmergencyActive = False
+            self._alarm.StopAlarm()
+            self._ventilation.StopExhaust()
+            self._history.append(event)
+
+    def ResetDoors(self) -> None:
+        """Nhân viên xác nhận an toàn rồi khóa cửa; không cho khóa khi còn khẩn cấp."""
+        if self._isEmergencyActive:
+            raise RuntimeError("Không được khóa cửa khi đang khẩn cấp.")
+        self._door.LockDoors()
+
+
+# =====================================================================
+# 4. OBSERVER PATTERN
+# =====================================================================
+class IAlertObserver(ABC):
+    """Hợp đồng nhận cảnh báo."""
+
+    @abstractmethod
+    def Update(self, alertEvent: AlertEvent) -> None:
+        pass
+
+
+class DashboardObserver(IAlertObserver):
+    """Hiển thị cảnh báo lên bảng điều khiển."""
+
+    def __init__(self):
+        self._displayed = 0
+
+    @property
+    def displayed(self) -> int:
+        return self._displayed
+
+    def Update(self, alertEvent: AlertEvent) -> None:
+        self._displayed += 1
+        print(f"   [DASHBOARD] {alertEvent.SensorName}: {alertEvent.Value:.1f}{alertEvent.Unit} "
+              f"[{alertEvent.Severity.name}]")
+
+
+class EmailAlertObserver(IAlertObserver):
+    """Mô phỏng gửi email cho ban quản lý (bỏ qua thông báo NORMAL)."""
+
+    def __init__(self):
+        self._sent: List[AlertSeverity] = []
+
+    @property
+    def sent(self) -> List[AlertSeverity]:
+        return list(self._sent)
+
+    def Update(self, alertEvent: AlertEvent) -> None:
+        if alertEvent.Severity == AlertSeverity.NORMAL:
+            return
+        self._sent.append(alertEvent.Severity)
+        print(f"   [EMAIL] Gửi ban quản lý: {alertEvent.SensorName} | {alertEvent.Severity.name} | "
+              f"{alertEvent.Value:.1f}{alertEvent.Unit}")
+
+
+class AuditLogObserver(IAlertObserver):
+    """Ghi lịch sử mọi cảnh báo."""
+
+    def __init__(self):
+        self._logs: List[str] = []
+
+    @property
+    def Logs(self) -> List[str]:
+        return list(self._logs)
+
+    def Update(self, alertEvent: AlertEvent) -> None:
+        entry = (f"{alertEvent.OccurredAt:%Y-%m-%d %H:%M:%S} | {alertEvent.SensorName} | "
+                 f"{alertEvent.Value:.1f}{alertEvent.Unit} | {alertEvent.Severity.name}")
+        self._logs.append(entry)
+        print(f"   [AUDIT] {entry}")
+
+
+class EmergencyBridgeObserver(IAlertObserver):
+    """Cầu nối Observer -> Mediator: CRITICAL gửi FIRE_DETECTED, NORMAL gửi ALL_CLEAR."""
+
+    def __init__(self, mediator: IEmergencyMediator):
+        if not isinstance(mediator, IEmergencyMediator):
+            raise TypeError("Cần một IEmergencyMediator.")
+        self._mediator = mediator
+
+    def Update(self, alertEvent: AlertEvent) -> None:
+        if alertEvent.Severity == AlertSeverity.CRITICAL:
+            self._mediator.Notify(self, EmergencyEvent.FIRE_DETECTED)
+        elif alertEvent.Severity == AlertSeverity.NORMAL:
+            self._mediator.Notify(self, EmergencyEvent.ALL_CLEAR)
+
+
+class SensorMonitor:
+    """
+    Subject của Observer: đọc cảm biến, phân loại theo ngưỡng và thông báo cho observer.
+    - value < warningThreshold: bình thường
+    - warningThreshold <= value < criticalThreshold: WARNING
+    - value >= criticalThreshold: CRITICAL
+    Khi một cảm biến từ WARNING/CRITICAL trở về bình thường thì phát thêm thông báo NORMAL.
+    """
+
+    def __init__(self, warningThreshold: float = 50.0, criticalThreshold: float = 70.0):
+        if not (0 <= warningThreshold < criticalThreshold):
+            raise ValueError("Ngưỡng phải thỏa 0 <= warning < critical.")
+        self._warningThreshold = warningThreshold
+        self._criticalThreshold = criticalThreshold
+        self._observers: List[IAlertObserver] = []
+        self._lastSeverity: dict[str, AlertSeverity] = {}
+
+    @property
+    def observerCount(self) -> int:
+        return len(self._observers)
+
+    def Attach(self, observer: IAlertObserver) -> None:
+        if not isinstance(observer, IAlertObserver):
+            raise TypeError("Observer phải thực thi IAlertObserver.")
+        if observer not in self._observers:
+            self._observers.append(observer)
+
+    def Detach(self, observer: IAlertObserver) -> None:
+        if observer in self._observers:
+            self._observers.remove(observer)
+
+    def Classify(self, value: float) -> AlertSeverity:
+        if value >= self._criticalThreshold:
+            return AlertSeverity.CRITICAL
+        if value >= self._warningThreshold:
+            return AlertSeverity.WARNING
+        return AlertSeverity.NORMAL
+
+    def CheckSensor(self, sensorName: str, sensor: ISensor) -> AlertSeverity:
+        """Đọc cảm biến, thông báo nếu cần, trả về mức độ hiện tại."""
+        if not sensorName or not sensorName.strip():
+            raise ValueError("Tên cảm biến không được rỗng.")
+        if not isinstance(sensor, ISensor):
+            raise TypeError("Cảm biến phải thực thi ISensor.")
+
+        value = sensor.ReadValue()
+        severity = self.Classify(value)
+        previous = self._lastSeverity.get(sensorName, AlertSeverity.NORMAL)
+        self._lastSeverity[sensorName] = severity
+
+        if severity == AlertSeverity.NORMAL:
+            if previous == AlertSeverity.NORMAL:
+                print(f"   [MONITOR] {sensorName}: {value:.1f}{sensor.GetUnit()} -> bình thường")
+                return severity
+            print(f"   [MONITOR] {sensorName}: {value:.1f}{sensor.GetUnit()} -> đã trở lại bình thường")
+
+        self._Notify(AlertEvent(sensorName, value, sensor.GetUnit(), severity, datetime.datetime.now()))
+        return severity
+
+    def _Notify(self, alertEvent: AlertEvent) -> None:
+        """Gọi mọi observer; một observer lỗi không chặn các observer còn lại."""
+        for observer in list(self._observers):
+            try:
+                observer.Update(alertEvent)
+            except Exception as ex:
+                print(f"   [ERROR] {type(observer).__name__} lỗi: {ex}")
+
+
+# =====================================================================
+# 5. KIỂM THỬ
+# =====================================================================
+results = {"pass": 0, "fail": 0}
+
+
+def check(testName: str, actual, expected) -> None:
+    ok = actual == expected
+    results["pass" if ok else "fail"] += 1
+    print(f"  [{'PASS' if ok else 'FAIL'}] {testName}: {actual}" + ("" if ok else f" (kỳ vọng {expected})"))
+
+
+def expectError(testName: str, expectedType, func, *args) -> None:
+    try:
+        func(*args)
+        results["fail"] += 1
+        print(f"  [FAIL] {testName}: không ném lỗi")
+    except expectedType as e:
+        results["pass"] += 1
+        print(f"  [PASS] {testName} -> {type(e).__name__}: {e}")
+    except Exception as e:
+        results["fail"] += 1
+        print(f"  [FAIL] {testName}: ném sai loại {type(e).__name__}: {e}")
+
+
+if __name__ == "__main__":
+    print("=== CAMPUS SAFETY HUB ===")
+
+    print("\n--- 1. ADAPTER ---")
+    legacy = LegacySmokeDetector(350)
+    smokeSensor: ISensor = SmokeSensorAdapter(legacy)
+    check("350/1000 -> %", smokeSensor.ReadValue(), 35.0)
+    check("Đơn vị", smokeSensor.GetUnit(), "% smoke")
+    check("Adapter là ISensor, cảm biến cũ thì không",
+          (isinstance(smokeSensor, ISensor), isinstance(legacy, ISensor)), (True, False))
+    check("Cảm biến cũ 1500 bị ép về 1000 -> 100%",
+          SmokeSensorAdapter(LegacySmokeDetector(1500)).ReadValue(), 100.0)
+    expectError("Adapter nhận None", TypeError, SmokeSensorAdapter, None)
+
+    alarm, door, vent = Alarm(), DoorController(), VentilationController()
+    mediator = EmergencyMediator(alarm, door, vent)
+    monitor = SensorMonitor()
+    dashboard, email, audit = DashboardObserver(), EmailAlertObserver(), AuditLogObserver()
+    for obs in (dashboard, email, audit, EmergencyBridgeObserver(mediator)):
+        monitor.Attach(obs)
+    monitor.Attach(dashboard)                                    # đăng ký trùng
+
+    print("\n--- 2. OBSERVER: phân loại theo ngưỡng ---")
+    check("Đăng ký trùng không bị thêm", monitor.observerCount, 4)
+    check("Mức 35% -> bình thường, không thông báo", monitor.CheckSensor("Smoke-Lab1", smokeSensor), AlertSeverity.NORMAL)
+    check("Dashboard chưa hiển thị gì", dashboard.displayed, 0)
+    check("Biên 49.9%", monitor.Classify(49.9), AlertSeverity.NORMAL)
+    check("Biên 50.0%", monitor.Classify(50.0), AlertSeverity.WARNING)
+    check("Biên 69.9%", monitor.Classify(69.9), AlertSeverity.WARNING)
+    check("Biên 70.0%", monitor.Classify(70.0), AlertSeverity.CRITICAL)
+
+    legacy.SetSmokeLevel(585)
+    check("Mức 58.5% -> WARNING", monitor.CheckSensor("Smoke-Lab1", smokeSensor), AlertSeverity.WARNING)
+    check("WARNING không kích hoạt Mediator", mediator.isEmergencyActive, False)
+
+    print("\n--- 3. MEDIATOR: CRITICAL -> quy trình khẩn cấp ---")
+    legacy.SetSmokeLevel(820)
+    check("Mức 82% -> CRITICAL", monitor.CheckSensor("Smoke-Lab1", smokeSensor), AlertSeverity.CRITICAL)
+    check("Còi kêu, cửa mở, quạt chạy", (alarm.isSounding, door.isUnlocked, vent.isRunning), (True, True, True))
+
+    print("\n--- 4. Hủy EmailAlertObserver, khói vẫn CRITICAL 75% ---")
+    monitor.Detach(email)
+    legacy.SetSmokeLevel(750)
+    monitor.CheckSensor("Smoke-Lab1", smokeSensor)
+    check("Email không nhận thêm (chỉ WARNING, CRITICAL trước đó)", email.sent,
+          [AlertSeverity.WARNING, AlertSeverity.CRITICAL])
+    check("Mediator không kích hoạt lại", mediator.history, [EmergencyEvent.FIRE_DETECTED])
+    expectError("Không khóa cửa khi đang khẩn cấp", RuntimeError, mediator.ResetDoors)
+
+    print("\n--- 5. Khói giảm về 20% -> ALL_CLEAR ---")
+    legacy.SetSmokeLevel(200)
+    monitor.CheckSensor("Smoke-Lab1", smokeSensor)
+    check("Còi tắt, quạt tắt", (alarm.isSounding, vent.isRunning), (False, False))
+    check("Cửa vẫn mở chờ xác nhận", door.isUnlocked, True)
+    mediator.ResetDoors()
+    check("Nhân viên xác nhận -> cửa khóa", door.isUnlocked, False)
+    check("Số dòng audit (WARNING, CRITICAL, CRITICAL, NORMAL)", len(audit.Logs), 4)
+
+    print("\n--- 6. Kiểm thử lỗi và độ bền ---")
+    class BrokenObserver(IAlertObserver):
+        def Update(self, alertEvent):
+            raise RuntimeError("observer hỏng")
+    monitor.Attach(BrokenObserver())
+    legacy.SetSmokeLevel(600)
+    before = dashboard.displayed
+    monitor.CheckSensor("Smoke-Lab1", smokeSensor)
+    check("Observer lỗi không chặn Dashboard", dashboard.displayed, before + 1)
+    expectError("Mã sự kiện dạng chuỗi", ValueError, mediator.Notify, None, "FIRE_DETECTED")
+    expectError("Attach đối tượng không phải observer", TypeError, monitor.Attach, "abc")
+    expectError("CheckSensor với cảm biến cũ chưa qua Adapter", TypeError, monitor.CheckSensor, "X", legacy)
+    expectError("Ngưỡng warning >= critical", ValueError, SensorMonitor, 80, 70)
+
+    print(f"\nTỔNG KẾT: {results['pass']} PASS / {results['fail']} FAIL")
